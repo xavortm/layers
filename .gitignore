@@ -5,6 +5,7 @@ benchmarks/repos/
 benchmarks/worktrees/
 benchmarks/worktrees-large/
 benchmarks/worktrees-go/
+benchmarks/worktrees-go-4k/
 benchmarks/oss/
 *.log
 .DS_Store

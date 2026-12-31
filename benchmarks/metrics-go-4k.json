@@ -1,0 +1,26 @@
+[
+  {
+    "arm": "armA-raw",
+    "id": "20e996fd-54dd-448f-b1a5-8b991040ed75",
+    "testPass": true,
+    "turns": 6,
+    "toolCalls": 9,
+    "uncachedInputTokens": 25033,
+    "cacheReadTokens": 67527,
+    "totalInputTokens": 92560,
+    "outputTokens": 3603,
+    "durationSec": 38
+  },
+  {
+    "arm": "armC-layers",
+    "id": "34429132-720b-4052-8be1-91c134ea41b3",
+    "testPass": true,
+    "turns": 6,
+    "toolCalls": 8,
+    "uncachedInputTokens": 25603,
+    "cacheReadTokens": 69470,
+    "totalInputTokens": 95073,
+    "outputTokens": 4179,
+    "durationSec": 35
+  }
+]

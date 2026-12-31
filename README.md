@@ -29,7 +29,15 @@ Side-by-side isolated runs comparing **Raw 2D files** (`read_file` / `edit_file`
 | **Uncached Input Tokens** | 105,083 | **81,650** | **-22.3%** *(up to -33.8%)* |
 | **Total Input Tokens** | 438,782 | **314,943** | **-28.2%** *(up to -40.1%)* |
 
-*Details in [benchmarks/REPORT.md](benchmarks/REPORT.md) and [benchmarks/metrics-go.json](benchmarks/metrics-go.json).*
+### Single 4,147-Line Go File (`billing_engine.go` — 1 task, cold session)
+
+| Metric (1 task) | Raw 2D | `layers` MCP | Delta |
+|---|---:|---:|---:|
+| **Tool Calls** | 9 | **8** *(5 excl. schema load)* | **-11.1%** |
+| **Wall Time** | 38s | **35s** | **-7.9%** |
+| **Total Input Tokens** | **92,560** | 95,073 *(incl. 1-time MCP schema load)* | +2.7% |
+
+*Details in [benchmarks/REPORT.md](benchmarks/REPORT.md), [benchmarks/metrics-go.json](benchmarks/metrics-go.json), and [benchmarks/metrics-go-4k.json](benchmarks/metrics-go-4k.json).*
 
 ---
 
