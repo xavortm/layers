@@ -1,0 +1,14 @@
+[
+  { "task": "1A-idempotency", "arm": "armA-raw", "id": "9364f7f5-7182-420c-8c0b-d2c4f73008b9" },
+  { "task": "1A-idempotency", "arm": "armB-lsp", "id": "0440ab57-fb9a-4409-a593-cb4077ac17f1" },
+  { "task": "1A-idempotency", "arm": "armC-layers", "id": "f72bc31f-1492-42cf-a039-58bfe0b4e0a9" },
+  { "task": "1B-reason-refactor", "arm": "armA-raw", "id": "a7f3dbbe-9550-4a65-b053-7b0681e79a5f" },
+  { "task": "1B-reason-refactor", "arm": "armB-lsp", "id": "2418dd6d-ab8f-475a-bbec-b7ebbb729b26" },
+  { "task": "1B-reason-refactor", "arm": "armC-layers", "id": "9bcf713b-ae9c-435f-9d14-551e371dba8c" },
+  { "task": "2A-task-timeout", "arm": "armA-raw", "id": "a661add9-ff27-4936-a160-ae2654ed07d3" },
+  { "task": "2A-task-timeout", "arm": "armB-lsp", "id": "81eacfc0-4f12-4773-bc6c-32e17485dc5d" },
+  { "task": "2A-task-timeout", "arm": "armC-layers", "id": "8a540a99-415c-4f02-9678-4e1d9f0d679f" },
+  { "task": "2B-rename-persist", "arm": "armA-raw", "id": "33f75dda-1b06-4853-8d00-7ef004cc977a" },
+  { "task": "2B-rename-persist", "arm": "armB-lsp", "id": "48bbe390-0f49-4ba1-9dba-f03fda011595" },
+  { "task": "2B-rename-persist", "arm": "armC-layers", "id": "3efa10c0-167b-4c79-9c74-def7631203cf" }
+]

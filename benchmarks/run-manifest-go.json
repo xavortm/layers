@@ -1,0 +1,8 @@
+[
+  { "task": "G1-coupon", "arm": "armA-raw", "id": "0a36e43d-26de-4f76-aaa8-4daf1bdfb9c5" },
+  { "task": "G1-coupon", "arm": "armC-layers", "id": "6ad8c20e-1f9f-45f4-ac89-df046a8143d6" },
+  { "task": "G2-correlation-refactor", "arm": "armA-raw", "id": "d9d01d6b-ab88-497b-bb66-3b16fa65dc95" },
+  { "task": "G2-correlation-refactor", "arm": "armC-layers", "id": "22ff5c34-ed9b-4d71-9e4c-c2d6a53430e6" },
+  { "task": "G3-refund-stock-bug", "arm": "armA-raw", "id": "ef8587c8-5b87-4496-9693-c68d400f5ce8" },
+  { "task": "G3-refund-stock-bug", "arm": "armC-layers", "id": "7ffbecce-8860-4b97-aa70-08cdb9589331" }
+]

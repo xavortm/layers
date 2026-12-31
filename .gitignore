@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.layers/
+benchmarks/repos/
+benchmarks/worktrees/
+benchmarks/worktrees-large/
+benchmarks/worktrees-go/
+benchmarks/oss/
+*.log
+.DS_Store

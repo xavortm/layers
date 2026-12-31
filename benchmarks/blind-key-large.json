@@ -1,0 +1,14 @@
+{
+  "L1-coupon": {
+    "Solution A": "armC-layers",
+    "Solution B": "armA-raw"
+  },
+  "L2-correlation-refactor": {
+    "Solution A": "armA-raw",
+    "Solution B": "armC-layers"
+  },
+  "L3-refund-stock-bug": {
+    "Solution A": "armC-layers",
+    "Solution B": "armA-raw"
+  }
+}

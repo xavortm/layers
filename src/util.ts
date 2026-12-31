@@ -1,0 +1,218 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+export const WORKSPACE_IGNORED_DIRS = new Set([
+  "node_modules",
+  "dist",
+  "build",
+  ".git",
+  ".layers",
+  "coverage",
+  ".next",
+  ".worktrees",
+  "vendor",
+  "testdata",
+  "target",
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".mypy_cache",
+  ".pytest_cache",
+  ".gradle",
+]);
+
+export function shortSha(text: string): string {
+  return crypto.createHash("sha256").update(text, "utf8").digest("hex").slice(0, 8);
+}
+
+export function fullSha(text: string): string {
+  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+export function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
+/**
+ * Resolves symlinks even when the leaf/subpath does not exist yet by walking up
+ * to the nearest existing ancestor, resolving its realpath, and re-appending the suffix.
+ */
+export function canonicalRoot(rootDir: string): string {
+  const resolved = path.resolve(rootDir);
+  let cur = resolved;
+  const tail: string[] = [];
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return resolved;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+  }
+  try {
+    const realAncestor = fs.realpathSync(cur);
+    return tail.length > 0 ? path.join(realAncestor, ...tail) : realAncestor;
+  } catch {
+    return resolved;
+  }
+}
+
+export function toPosixRel(rootDir: string, absPath: string): string {
+  return path.relative(rootDir, absPath).split(path.sep).join("/");
+}
+
+/**
+ * Resolves a path strictly inside `rootDir`, preventing path traversal and
+ * symlink escapes even for non-existent target files.
+ */
+export function toAbsPath(rootDir: string, relOrAbs: string): string {
+  const root = canonicalRoot(rootDir);
+  const raw = path.isAbsolute(relOrAbs)
+    ? path.normalize(relOrAbs)
+    : path.resolve(root, relOrAbs);
+  const checkPath = canonicalRoot(raw);
+  if (checkPath !== root && !checkPath.startsWith(root + path.sep)) {
+    throw new Error(`Path escapes workspace root: ${relOrAbs}`);
+  }
+  return checkPath;
+}
+
+/**
+ * Re-indents replacement lines 2..N to match `targetColumn` using `indentChar` (" " or "\t")
+ * without corrupting already-aligned blocks or multi-line template literals.
+ */
+export function reindentReplacement(
+  code: string,
+  targetColumn: number,
+  indentChar = " "
+): string {
+  const lines = code.split("\n");
+  if (lines.length <= 1) return code.trimStart();
+
+  const firstLeading = lines[0].match(/^[ \t]*/)?.[0].length ?? 0;
+  lines[0] = lines[0].slice(firstLeading);
+
+  if (targetColumn <= 0) {
+    return lines.join("\n");
+  }
+
+  let lastNonEmpty = "";
+  for (let i = lines.length - 1; i >= 1; i--) {
+    if (lines[i].trim().length > 0) {
+      lastNonEmpty = lines[i];
+      break;
+    }
+  }
+  const lastLeading = lastNonEmpty.match(/^[ \t]*/)?.[0].length ?? 0;
+
+  if (firstLeading > 0) {
+    const delta = targetColumn - firstLeading;
+    if (delta === 0) return lines.join("\n");
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i].trim().length === 0) continue;
+      if (delta > 0) {
+        lines[i] = indentChar.repeat(delta) + lines[i];
+      } else {
+        const remove = Math.min(-delta, lines[i].match(/^[ \t]*/)?.[0].length ?? 0);
+        lines[i] = lines[i].slice(remove);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  if (lastLeading >= targetColumn) {
+    return lines.join("\n");
+  }
+
+  const pad = indentChar.repeat(targetColumn);
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i].trim().length === 0) continue;
+    lines[i] = pad + lines[i];
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Splits camelCase, PascalCase, snake_case, and path segments into lowercase search tokens.
+ */
+export function tokenizeForSearch(text: string): string[] {
+  const raw = text.match(/[A-Za-z0-9_]+/g) ?? [];
+  const out: string[] = [];
+  for (const tok of raw) {
+    const parts = tok
+      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+      .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+      .split(/[_\s]+/);
+    for (const p of parts) {
+      const lower = p.toLowerCase();
+      if (lower.length >= 2) out.push(lower);
+    }
+    const whole = tok.toLowerCase();
+    if (whole.length >= 2 && parts.length > 1) out.push(whole);
+  }
+  return out;
+}
+
+export function globToRegExp(glob: string): RegExp {
+  const DOUBLE_STAR_SLASH = "\u0000";
+  const DOUBLE_STAR = "\u0001";
+  const pattern = glob
+    .replace(/\*\*\//g, DOUBLE_STAR_SLASH)
+    .replace(/\*\*/g, DOUBLE_STAR)
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, "[^/]*")
+    .replace(/\?/g, "[^/]")
+    .replace(new RegExp(DOUBLE_STAR_SLASH, "g"), "(?:.*/)?")
+    .replace(new RegExp(DOUBLE_STAR, "g"), ".*");
+  return new RegExp(`^${pattern}$`);
+}
+
+const IMPORT_BLOCK_RE = /^(?:import\s|from\s+\S+\s+import\s|use\s|#include\s)/;
+const IMPORT_SPLIT_RE = /\n(?=(?:import\s|from\s+\S+\s+import\s|use\s|#include\s))/;
+
+export function deduplicateScopeBlocks(
+  scope: string,
+  seenBlocks: Set<string>,
+  seenImports: Set<string>
+): string {
+  const novelBlocks: string[] = [];
+  for (const block of scope.split("\n\n")) {
+    const trimmed = block.trim();
+    if (!trimmed) continue;
+    if (IMPORT_BLOCK_RE.test(trimmed)) {
+      const stmts = trimmed.split(IMPORT_SPLIT_RE);
+      const novelStmts: string[] = [];
+      for (const s of stmts) {
+        const key = s.trim();
+        if (!seenImports.has(key)) {
+          seenImports.add(key);
+          novelStmts.push(s);
+        }
+      }
+      if (novelStmts.length > 0) {
+        novelBlocks.push(novelStmts.join("\n"));
+      }
+    } else if (!seenBlocks.has(trimmed)) {
+      seenBlocks.add(trimmed);
+      novelBlocks.push(block);
+    }
+  }
+  return novelBlocks.join("\n\n");
+}
+
+export class AsyncMutex {
+  private chain: Promise<void> = Promise.resolve();
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const prev = this.chain;
+    this.chain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+}
