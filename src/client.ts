@@ -4,7 +4,14 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getDaemonPaths } from "./daemon.js";
-import { PROTOCOL_VERSION, SliceResponse } from "./types.js";
+import {
+  ApplyEditsResponse,
+  EditableSliceItem,
+  PROTOCOL_VERSION,
+  RefactorResponse,
+  SliceResponse,
+  UndoResponse,
+} from "./types.js";
 import { canonicalRoot, deduplicateScopeBlocks } from "./util.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -228,28 +235,14 @@ export function formatCompactSlice(s: SliceResponse): string {
 
   if (s.editable.length > 0) {
     out.push("\n## EDITABLE");
-    const shownScopeStateByFile = new Map<
-      string,
-      { blocks: Set<string>; imports: Set<string> }
-    >();
-    for (const item of s.editable) {
-      out.push(`--- ${item.id} | sha=${item.sha} | L${item.lines[0]}-${item.lines[1]} ---`);
-      if (item.enclosing_scope) {
-        let state = shownScopeStateByFile.get(item.file);
-        if (!state) {
-          state = { blocks: new Set<string>(), imports: new Set<string>() };
-          shownScopeStateByFile.set(item.file, state);
-        }
-        const novel = deduplicateScopeBlocks(
-          item.enclosing_scope,
-          state.blocks,
-          state.imports
-        );
-        if (novel.length > 0) {
-          out.push(`/* scope (${item.file}) */\n${novel}`);
-        }
-      }
-      out.push(item.code);
+    appendEditableItems(out, s.editable);
+  }
+
+  if (s.skeletons && s.skeletons.length > 0) {
+    out.push("\n## SKELETONS (expand members via mode='body')");
+    for (const sk of s.skeletons) {
+      out.push(`--- ${sk.id} | L${sk.lines[0]}-${sk.lines[1]} ---`);
+      out.push(sk.skeleton);
     }
   }
 
@@ -310,5 +303,221 @@ export function formatCompactSlice(s: SliceResponse): string {
     }
   }
 
+  return out.join("\n");
+}
+
+function appendEditableItems(out: string[], items: EditableSliceItem[]): void {
+  const shownScopeStateByFile = new Map<
+    string,
+    { blocks: Set<string>; imports: Set<string> }
+  >();
+  for (const item of items) {
+    out.push(`--- ${item.id} | sha=${item.sha} | L${item.lines[0]}-${item.lines[1]} ---`);
+    if (item.enclosing_scope) {
+      let state = shownScopeStateByFile.get(item.file);
+      if (!state) {
+        state = { blocks: new Set<string>(), imports: new Set<string>() };
+        shownScopeStateByFile.set(item.file, state);
+      }
+      const novel = deduplicateScopeBlocks(
+        item.enclosing_scope,
+        state.blocks,
+        state.imports
+      );
+      if (novel.length > 0) {
+        out.push(`/* scope (${item.file}) */\n${novel}`);
+      }
+    }
+    out.push(item.code);
+  }
+}
+
+export function formatCompactExpand(mode: string, data: unknown): string {
+  const obj = (data ?? {}) as Record<string, unknown>;
+  if (typeof obj.error === "string") return `ERROR: ${obj.error}`;
+
+  if (mode === "body") {
+    const items = (obj.items as EditableSliceItem[] | undefined) ?? [];
+    if (items.length === 0) return "(no symbols found)";
+    const out: string[] = [];
+    appendEditableItems(out, items);
+    return out.join("\n");
+  }
+
+  if (mode === "types") {
+    const items = (obj.items as Array<{ id: string; code: string; sha: string }> | undefined) ?? [];
+    if (items.length === 0) return "(no types found)";
+    return items.map((t) => `--- ${t.id} | sha=${t.sha} ---\n${t.code}`).join("\n");
+  }
+
+  if (mode === "contract") {
+    const items =
+      (obj.items as Array<{ id: string; kind: string; signature: string }> | undefined) ?? [];
+    if (items.length === 0) return "(no contracts found)";
+    return items.map((c) => `${c.id}: ${c.signature}`).join("\n");
+  }
+
+  if (mode === "raw") {
+    const range = (obj.range as [number, number] | undefined) ?? [1, 1];
+    return `=== ${obj.file} L${range[0]}-${range[1]}/${obj.total_lines} ===\n${obj.content ?? ""}`;
+  }
+
+  if (mode === "grep") {
+    const matches =
+      (obj.matches as Array<{ file: string; line: number; symbol?: string; text: string }> | undefined) ??
+      [];
+    if (matches.length === 0) return `GREP "${obj.query}": 0 matches`;
+    const lines = matches.map(
+      (m) => `${m.file}:${m.line}${m.symbol ? ` [${m.symbol}]` : ""}: ${m.text}`
+    );
+    if (obj.truncated) lines.push("... (truncated; narrow glob or increase limit)");
+    return lines.join("\n");
+  }
+
+  if (mode === "callers") {
+    const results =
+      (obj.results as
+        | Array<{
+            id: string;
+            total: number;
+            offset: number;
+            items: Array<{ id?: string; file: string; line: number }>;
+          }>
+        | undefined) ?? [];
+    const out: string[] = [];
+    for (const r of results) {
+      const list = r.items.map((c) => (c.id ? `${c.id}@L${c.line}` : `${c.file}:${c.line}`)).join(", ");
+      out.push(`${r.id} (${r.items.length}/${r.total}): ${list || "(none)"}`);
+    }
+    return out.join("\n") || "(no callers)";
+  }
+
+  if (mode === "path") {
+    if (!obj.found) return "PATH: not found";
+    const nodes =
+      (obj.nodes as Array<{ id: string; signature?: string }> | undefined) ?? [];
+    const dirLabel = obj.directed ? "directed" : "undirected";
+    const out = [`PATH (${dirLabel}, ${Math.max(0, nodes.length - 1)} hops):`];
+    for (const n of nodes) {
+      out.push(n.signature ? `  ${n.id}: ${n.signature}` : `  ${n.id}`);
+    }
+    return out.join("\n");
+  }
+
+  if (mode === "outline") {
+    if (obj.scope === "symbols") {
+      const items =
+        (obj.items as Array<{
+          id: string;
+          lines: [number, number];
+          signature: string;
+          total_members: number;
+          members: Array<{ id: string; lines: [number, number]; signature: string }>;
+        }>) ?? [];
+      const out: string[] = [];
+      for (const it of items) {
+        out.push(`--- ${it.id} | L${it.lines[0]}-${it.lines[1]} (${it.total_members} members) ---`);
+        out.push(`${it.signature} {`);
+        for (const m of it.members) {
+          out.push(`  ${m.signature}  // ${m.id} (L${m.lines[0]}-${m.lines[1]})`);
+        }
+        if (it.members.length < it.total_members) {
+          out.push(`  // +${it.total_members - it.members.length} more (use offset/limit)`);
+        }
+        out.push("}");
+      }
+      return out.join("\n") || "(empty outline)";
+    }
+    const syms =
+      (obj.symbols as Array<{
+        id: string;
+        kind: string;
+        file?: string;
+        parentId?: string;
+        lines: [number, number];
+        signature: string;
+      }>) ?? [];
+    const header =
+      obj.scope === "file"
+        ? `=== OUTLINE ${obj.file} (${syms.length}/${obj.total_symbols} symbols) ===`
+        : `=== REPO OUTLINE (top ${syms.length}/${obj.total_symbols} symbols by PageRank) ===`;
+    const out = [header];
+    for (const s of syms) {
+      const indent = s.parentId ? "  " : "";
+      out.push(`${indent}${s.id} [L${s.lines[0]}-${s.lines[1]}]: ${s.signature}`);
+    }
+    return out.join("\n");
+  }
+
+  return JSON.stringify(data);
+}
+
+export function formatCompactApply(res: ApplyEditsResponse): string {
+  const out: string[] = [
+    `STATUS: ${res.status}${res.snapshot_id ? ` | snap=${res.snapshot_id}` : ""}`,
+  ];
+  if (res.error) out.push(`ERROR: ${res.error}`);
+  if (res.updated.length > 0) {
+    out.push(
+      "UPDATED: " +
+        res.updated
+          .map((u) => (u.id ? `${u.id} (sha=${u.sha})` : u.file))
+          .join(", ")
+    );
+  }
+  if (res.auto_imports_applied.length > 0) {
+    out.push(`AUTO_IMPORTS: ${res.auto_imports_applied.join("; ")}`);
+  }
+  if (res.ambiguous_imports.length > 0) {
+    out.push(
+      "AMBIGUOUS_IMPORTS: " +
+        res.ambiguous_imports
+          .map((a) => `${a.identifier}@${a.file} [${a.candidates.join(" | ")}]`)
+          .join("; ")
+    );
+  }
+  if (res.diagnostics.length > 0) {
+    out.push(`## DIAGNOSTICS (${res.diagnostics.length}${res.diagnostics_truncated ? "+" : ""})`);
+    for (const d of res.diagnostics) {
+      out.push(`${d.file}:${d.line}${d.symbol ? ` [${d.symbol}]` : ""} ${d.code}: ${d.message}`);
+    }
+  }
+  if (res.tests) {
+    out.push(
+      `## TESTS (${res.tests.passed ? "PASS" : "FAIL"} | ${res.tests.test_scope}): ${res.tests.summary}`
+    );
+    for (const f of res.tests.failures) out.push(f);
+  }
+  if (res.auto_expanded_callers.length > 0) {
+    out.push(
+      `## BROKEN CALLERS (${res.auto_expanded_callers.length}${res.remaining_broken_callers > 0 ? ` +${res.remaining_broken_callers} more` : ""})`
+    );
+    appendEditableItems(out, res.auto_expanded_callers);
+  }
+  return out.join("\n");
+}
+
+export function formatCompactRefactor(res: RefactorResponse): string {
+  const out: string[] = [
+    `STATUS: ${res.status}${res.snapshot_id ? ` | snap=${res.snapshot_id}` : ""} | renamed=${res.locations_renamed} across ${res.files_changed.length} file(s)`,
+  ];
+  if (res.error) out.push(`ERROR: ${res.error}`);
+  if (res.files_changed.length > 0) out.push(`FILES: ${res.files_changed.join(", ")}`);
+  if (res.diagnostics.length > 0) {
+    out.push(`## DIAGNOSTICS (${res.diagnostics.length}${res.diagnostics_truncated ? "+" : ""})`);
+    for (const d of res.diagnostics) {
+      out.push(`${d.file}:${d.line}${d.symbol ? ` [${d.symbol}]` : ""} ${d.code}: ${d.message}`);
+    }
+  }
+  return out.join("\n");
+}
+
+export function formatCompactUndo(res: UndoResponse): string {
+  const out: string[] = [`STATUS: ${res.status}`];
+  if (res.error) out.push(`ERROR: ${res.error}`);
+  if (res.restored_files.length > 0) out.push(`RESTORED: ${res.restored_files.join(", ")}`);
+  if (res.conflicts && res.conflicts.length > 0) {
+    out.push(`CONFLICTS: ${res.conflicts.join(", ")}`);
+  }
   return out.join("\n");
 }

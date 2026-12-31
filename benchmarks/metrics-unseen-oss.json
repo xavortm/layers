@@ -1,0 +1,54 @@
+[
+  {
+    "task": "zod-number (5,477L TS)",
+    "arm": "armA-raw",
+    "id": "a54b0f76-3261-4490-8bb5-e32e4ce55bfd",
+    "pass": true,
+    "turns": 7,
+    "toolCalls": 10,
+    "uncached": 29640,
+    "cached": 96766,
+    "total": 126406,
+    "out": 3473,
+    "sec": 28
+  },
+  {
+    "task": "zod-number (5,477L TS)",
+    "arm": "armC-layers",
+    "id": "2348d03c-69a4-4595-9295-f9aee27a0339",
+    "pass": true,
+    "turns": 13,
+    "toolCalls": 18,
+    "uncached": 48264,
+    "cached": 279259,
+    "total": 327523,
+    "out": 6545,
+    "sec": 61
+  },
+  {
+    "task": "fasthttp-header (5,507L Go)",
+    "arm": "armA-raw",
+    "id": "ddd79206-521c-471c-aebb-0861e0f2e998",
+    "pass": true,
+    "turns": 6,
+    "toolCalls": 10,
+    "uncached": 25778,
+    "cached": 73960,
+    "total": 99738,
+    "out": 3168,
+    "sec": 20
+  },
+  {
+    "task": "fasthttp-header (5,507L Go)",
+    "arm": "armC-layers",
+    "id": "bf8f89f1-3418-45a1-9456-844366e851d6",
+    "pass": true,
+    "turns": 8,
+    "toolCalls": 15,
+    "uncached": 38392,
+    "cached": 151615,
+    "total": 190007,
+    "out": 4672,
+    "sec": 35
+  }
+]

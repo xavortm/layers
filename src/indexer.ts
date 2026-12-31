@@ -20,8 +20,13 @@ export class SymbolIndex {
   private referencedBy = new Map<string, Map<string, RefEdge>>(); // targetId -> callerId -> RefEdge
   private usesTypes = new Map<string, Set<string>>();
   private testedBy = new Map<string, Set<string>>(); // targetId -> testSymbolId
+  private childrenByParent = new Map<string, string[]>(); // parentId -> childSymbolIds
 
-  // BM25 inverted index
+  // Fast exact-name lookup (lowercase name/shortName -> symbolIds)
+  private byLowerName = new Map<string, Set<string>>();
+  private byLowerShortName = new Map<string, Set<string>>();
+
+  // BM25F inverted index (weighted term frequencies across name/sig/file/body)
   private docTokens = new Map<string, Map<string, number>>();
   private postings = new Map<string, Map<string, number>>();
   private docLengths = new Map<string, number>();
@@ -64,11 +69,17 @@ export class SymbolIndex {
     return Array.from(this.testedBy.get(id) ?? []);
   }
 
+  getChildren(parentId: string): IndexedSymbol[] {
+    const ids = this.childrenByParent.get(parentId) ?? [];
+    return ids.map((id) => this.symbols.get(id)!).filter(Boolean);
+  }
+
   findEnclosingSymbol(relFile: string, offset: number): IndexedSymbol | undefined {
     const syms = this.getFileSymbols(relFile);
     let best: IndexedSymbol | undefined;
     for (const s of syms) {
-      if (offset >= s.start && offset <= s.end) {
+      if (s.start > offset) break;
+      if (offset <= s.end) {
         if (!best || s.end - s.start < best.end - best.start) {
           best = s;
         }
@@ -84,6 +95,9 @@ export class SymbolIndex {
     this.referencedBy.clear();
     this.usesTypes.clear();
     this.testedBy.clear();
+    this.childrenByParent.clear();
+    this.byLowerName.clear();
+    this.byLowerShortName.clear();
     this.docTokens.clear();
     this.postings.clear();
     this.docLengths.clear();
@@ -95,6 +109,10 @@ export class SymbolIndex {
       for (const sym of syms) {
         this.addSymbol(sym);
       }
+    }
+    for (const [file, ids] of this.byFile) {
+      ids.sort((a, b) => (this.symbols.get(a)?.start ?? 0) - (this.symbols.get(b)?.start ?? 0));
+      this.byFile.set(file, ids);
     }
     this.ingestEdges(edges);
 
@@ -227,6 +245,10 @@ export class SymbolIndex {
       const oldIds = this.byFile.get(rel) ?? [];
       for (const id of oldIds) {
         removedIds.push(id);
+        const oldSym = this.symbols.get(id);
+        if (oldSym) {
+          this.removeSymbolFromLookups(oldSym);
+        }
         this.clearOutgoingEdges(id);
         this.referencedBy.delete(id);
         this.testedBy.delete(id);
@@ -245,7 +267,7 @@ export class SymbolIndex {
     const newSyms: IndexedSymbol[] = [];
     const addedNames = new Set<string>();
 
-    for (const syms of extractedSyms.values()) {
+    for (const [rel, syms] of extractedSyms) {
       for (const s of syms) {
         this.addSymbol(s);
         newSyms.push(s);
@@ -253,6 +275,10 @@ export class SymbolIndex {
           const shortName = s.name.split(".").pop() ?? s.name;
           if (shortName.length >= 2) addedNames.add(shortName);
         }
+      }
+      const ids = this.byFile.get(rel);
+      if (ids) {
+        ids.sort((a, b) => (this.symbols.get(a)?.start ?? 0) - (this.symbols.get(b)?.start ?? 0));
       }
     }
     if (newSyms.length > 0) {
@@ -350,24 +376,179 @@ export class SymbolIndex {
     this.usesTypes.delete(symbolId);
   }
 
+  /**
+   * Exact & qualified identifier matcher: extracts explicit symbol names
+   * (e.g. "ZodStringCheck", "ZodString._parse", or paired "ZodString _parse")
+   * from a query so explicitly named symbols never get buried by BM25 length bias.
+   */
+  searchExactIdentifiers(query: string, limit = 12): Array<{ id: string; score: number }> {
+    const rawIdents = query.match(/[A-Za-z_$][A-Za-z0-9_$.]*/g) ?? [];
+    if (rawIdents.length === 0) return [];
+
+    const scores = new Map<string, number>();
+    const addScore = (id: string, delta: number) => {
+      const sym = this.symbols.get(id);
+      if (!sym) return;
+      let mult = 1.0;
+      if (sym.kind === "test") mult *= 0.55;
+      else if (sym.kind === "const" && !sym.exported && this.backend.isTestFile(sym.file)) {
+        mult *= 0.25;
+      }
+      scores.set(id, (scores.get(id) ?? 0) + delta * mult);
+    };
+
+    const lowerIdents = rawIdents.map((r) => r.toLowerCase());
+    for (const ident of lowerIdents) {
+      if (ident.length < 2) continue;
+      // Full name match (e.g. "zodstring._parse" or "zodstringcheck")
+      const fullHits = this.byLowerName.get(ident);
+      if (fullHits) {
+        for (const id of fullHits) addScore(id, 3.0);
+      }
+      // Short name match (e.g. "_parse" or "trim" or "startswith")
+      const shortHits = this.byLowerShortName.get(ident);
+      if (shortHits && shortHits.size <= 40) {
+        const specificity = 1 / Math.log2(shortHits.size + 1);
+        for (const id of shortHits) addScore(id, 1.8 * specificity);
+      }
+    }
+
+    // Paired container + member resolution: e.g. "ZodString _parse" -> "ZodString._parse"
+    for (let i = 0; i < lowerIdents.length; i++) {
+      const a = lowerIdents[i];
+      if (a.includes(".") || a.length < 2) continue;
+      for (let j = 0; j < lowerIdents.length; j++) {
+        if (i === j) continue;
+        const b = lowerIdents[j];
+        if (b.includes(".") || b.length < 2) continue;
+        const pairHits = this.byLowerName.get(`${a}.${b}`);
+        if (pairHits) {
+          for (const id of pairHits) addScore(id, 4.5);
+        }
+      }
+    }
+
+    return Array.from(scores.entries())
+      .map(([id, score]) => ({ id, score }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
+  }
+
+  /**
+   * Query-seeded Personalized PageRank (PPR) over the bidirectional symbol graph
+   * (inspired by HippoRAG / RepoGraph). Diffuses relevance from lexical seeds to
+   * tightly coupled callees, callers, types, and parent/child members in <1ms.
+   */
+  computePersonalizedPageRank(
+    seedScores: Array<{ id: string; score: number }>,
+    iterations = 8,
+    alpha = 0.35
+  ): Map<string, number> {
+    const teleport = new Map<string, number>();
+    let totalSeed = 0;
+    for (const s of seedScores.slice(0, 15)) {
+      if (s.score > 0 && this.symbols.has(s.id)) {
+        teleport.set(s.id, (teleport.get(s.id) ?? 0) + s.score);
+        totalSeed += s.score;
+      }
+    }
+    if (totalSeed <= 0) return new Map();
+    for (const [id, v] of teleport) teleport.set(id, v / totalSeed);
+
+    let scores = new Map<string, number>(teleport);
+
+    for (let iter = 0; iter < iterations; iter++) {
+      const next = new Map<string, number>();
+      for (const [id, tv] of teleport) {
+        next.set(id, alpha * tv);
+      }
+
+      for (const [id, mass] of scores) {
+        if (mass < 1e-6) continue;
+        const sym = this.symbols.get(id);
+        if (!sym) continue;
+
+        const neighbors: Array<[string, number]> = [];
+        const refs = this.references.get(id);
+        if (refs) {
+          for (const t of refs) neighbors.push([t, 1.0]);
+        }
+        const types = this.usesTypes.get(id);
+        if (types) {
+          for (const t of types) neighbors.push([t, 0.8]);
+        }
+        const rev = this.referencedBy.get(id);
+        if (rev && rev.size <= 30) {
+          for (const callerId of rev.keys()) neighbors.push([callerId, 0.55]);
+        }
+        if (sym.parentId && this.symbols.has(sym.parentId)) {
+          neighbors.push([sym.parentId, 0.4]);
+        }
+        const children = this.childrenByParent.get(id);
+        if (children && children.length <= 40) {
+          for (const c of children) neighbors.push([c, 0.35]);
+        }
+
+        if (neighbors.length === 0) continue;
+        // Hub-discounted transition weights: divide by sqrt(inDegree + 1) so PPR mass
+        // flows to specific architectural neighbors (e.g. execModifier/getModifier)
+        // rather than leaking into generic high-fan-in utilities (e.g. ForEach/Parse/logger).
+        let wSum = 0;
+        const discounted: Array<[string, number]> = [];
+        for (const [nId, w] of neighbors) {
+          const inDeg = this.referencedBy.get(nId)?.size ?? 0;
+          const dw = w / Math.sqrt(inDeg + 1);
+          discounted.push([nId, dw]);
+          wSum += dw;
+        }
+        if (wSum <= 0) continue;
+        const spread = (1 - alpha) * mass;
+        for (const [nId, dw] of discounted) {
+          next.set(nId, (next.get(nId) ?? 0) + spread * (dw / wSum));
+        }
+      }
+      scores = next;
+    }
+
+    let maxVal = 0;
+    for (const v of scores.values()) if (v > maxVal) maxVal = v;
+    if (maxVal > 0) {
+      for (const [id, v] of scores) scores.set(id, v / maxVal);
+    }
+    return scores;
+  }
+
   searchHybrid(query: string, limit = 10): Array<{ id: string; score: number }> {
+    const exact = this.searchExactIdentifiers(query, limit * 2);
     const bm25 = this.searchBM25(query, limit * 2);
     const subword = this.subwordIndex.search(query, limit * 2);
-    let fused =
-      bm25.length === 0
-        ? subword.slice(0, limit * 2)
-        : subword.length === 0
-          ? bm25.slice(0, limit * 2)
-          : fuseRankingsRRF([bm25, subword], limit * 2);
 
-    fused = fused
+    const lists: Array<Array<{ id: string; score: number }>> = [];
+    const weights: number[] = [];
+    if (exact.length > 0) {
+      lists.push(exact);
+      weights.push(1.8);
+    }
+    if (bm25.length > 0) {
+      lists.push(bm25);
+      weights.push(1.2);
+    }
+    if (subword.length > 0) {
+      lists.push(subword);
+      weights.push(1.0);
+    }
+    if (lists.length === 0) return [];
+
+    const fused = fuseRankingsRRF(lists, limit * 2, 60, weights);
+    const ppr = this.computePersonalizedPageRank(fused, 8, 0.35);
+
+    return fused
       .map((item) => ({
         id: item.id,
-        score: item.score * (1 + 0.25 * this.getPageRank(item.id)),
+        score: item.score * (1 + 0.35 * (ppr.get(item.id) ?? 0)),
       }))
       .sort((a, b) => b.score - a.score)
       .slice(0, limit);
-    return fused;
   }
 
   searchBM25(query: string, limit = 10): Array<{ id: string; score: number }> {
@@ -376,7 +557,9 @@ export class SymbolIndex {
 
     const N = Math.max(this.symbols.size, 1);
     const k1 = 1.5;
-    const b = 0.75;
+    // Softer length normalization (b=0.35 vs prose 0.75) so real 100-200 line methods
+    // are not crushed by 1-line const aliases or tiny test helpers.
+    const b = 0.35;
     const scores = new Map<string, number>();
 
     for (const term of terms) {
@@ -402,10 +585,13 @@ export class SymbolIndex {
       const nameLower = sym.name.toLowerCase();
       const shortName = (sym.name.split(".").pop() ?? sym.name).toLowerCase();
       for (const t of terms) {
-        if (shortName === t || nameLower === t) mult += 0.75;
+        if (shortName === t || nameLower === t) mult += 0.85;
         else if (nameLower.includes(t)) mult += 0.25;
       }
-      if (sym.kind === "test") mult *= 0.65;
+      if (sym.kind === "test") mult *= 0.6;
+      else if (sym.kind === "const" && !sym.exported && this.backend.isTestFile(sym.file)) {
+        mult *= 0.3;
+      }
       if (!wantsConstructor && (sym.name.endsWith(".constructor") || sym.name.endsWith(".__init__"))) {
         mult *= 0.55;
       }
@@ -437,21 +623,77 @@ export class SymbolIndex {
     }
   }
 
+  private removeSymbolFromLookups(sym: IndexedSymbol): void {
+    const nameLower = sym.name.toLowerCase();
+    const shortLower = (sym.name.split(".").pop() ?? sym.name).toLowerCase();
+    const fnSet = this.byLowerName.get(nameLower);
+    if (fnSet) {
+      fnSet.delete(sym.id);
+      if (fnSet.size === 0) this.byLowerName.delete(nameLower);
+    }
+    const snSet = this.byLowerShortName.get(shortLower);
+    if (snSet) {
+      snSet.delete(sym.id);
+      if (snSet.size === 0) this.byLowerShortName.delete(shortLower);
+    }
+    if (sym.parentId) {
+      const kids = this.childrenByParent.get(sym.parentId);
+      if (kids) {
+        const idx = kids.indexOf(sym.id);
+        if (idx >= 0) kids.splice(idx, 1);
+        if (kids.length === 0) this.childrenByParent.delete(sym.parentId);
+      }
+    }
+    this.childrenByParent.delete(sym.id);
+  }
+
   private addSymbol(sym: IndexedSymbol): void {
     this.symbols.set(sym.id, sym);
     const list = this.byFile.get(sym.file) ?? [];
     list.push(sym.id);
     this.byFile.set(sym.file, list);
 
-    const tokens = tokenizeForSearch(
-      `${sym.file} ${sym.name} ${sym.signature} ${sym.code}`
-    );
-    const tfMap = new Map<string, number>();
-    for (const t of tokens) {
-      tfMap.set(t, (tfMap.get(t) ?? 0) + 1);
+    if (sym.parentId) {
+      let kids = this.childrenByParent.get(sym.parentId);
+      if (!kids) {
+        kids = [];
+        this.childrenByParent.set(sym.parentId, kids);
+      }
+      kids.push(sym.id);
     }
+
+    const nameLower = sym.name.toLowerCase();
+    const shortLower = (sym.name.split(".").pop() ?? sym.name).toLowerCase();
+    let fnSet = this.byLowerName.get(nameLower);
+    if (!fnSet) {
+      fnSet = new Set();
+      this.byLowerName.set(nameLower, fnSet);
+    }
+    fnSet.add(sym.id);
+    let snSet = this.byLowerShortName.get(shortLower);
+    if (!snSet) {
+      snSet = new Set();
+      this.byLowerShortName.set(shortLower, snSet);
+    }
+    snSet.add(sym.id);
+
+    // Fielded BM25F term weights: name (4x) > signature (2x) > file (1.5x) > body (1x)
+    const tfMap = new Map<string, number>();
+    const addField = (text: string, weight: number): number => {
+      const toks = tokenizeForSearch(text);
+      for (const t of toks) {
+        tfMap.set(t, (tfMap.get(t) ?? 0) + weight);
+      }
+      return toks.length;
+    };
+    let rawLen = 0;
+    rawLen += addField(sym.name, 4.0);
+    rawLen += addField(sym.signature, 2.0);
+    rawLen += addField(sym.file, 1.5);
+    rawLen += addField(sym.code, 1.0);
+
     this.docTokens.set(sym.id, tfMap);
-    const docLen = Math.max(tokens.length, 1);
+    const docLen = Math.max(rawLen, 1);
     this.docLengths.set(sym.id, docLen);
     this.totalDocLen += docLen;
     for (const [term, tf] of tfMap) {

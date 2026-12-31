@@ -207,7 +207,7 @@ describe("layers Phase 3 (MCP, V8 coverage, Hybrid RRF)", () => {
       const target = sliceData.editable.find((e) => e.id === "src/engine.ts::PaymentEngine.charge");
       assert.ok(target, "MCP layers_slice returned PaymentEngine.charge");
 
-      // Patch via MCP
+      // Patch via MCP (compact format by default + single-hunk patch shorthand)
       const applyRes = await call("tools/call", {
         name: "layers_apply",
         arguments: {
@@ -216,24 +216,45 @@ describe("layers Phase 3 (MCP, V8 coverage, Hybrid RRF)", () => {
               op: "patch",
               id: target.id,
               sha: target.sha,
-              edits: [{ target: "+ 25", replacement: "+ 30" }],
+              target: "+ 25",
+              replacement: "+ 30",
             },
           ],
           verify: "types",
         },
       });
-      const applyData = JSON.parse(applyRes.result.content[0].text);
-      assert.equal(applyData.status, "ok");
+      const applyText = applyRes.result.content[0].text;
+      assert.ok(applyText.startsWith("STATUS: ok | snap="), `expected compact apply output: ${applyText}`);
+      const snapMatch = applyText.match(/snap=(snap_\d+)/);
+      assert.ok(snapMatch, "snapshot_id present in compact apply output");
       assert.ok(fs.readFileSync(path.join(dir, "src/engine.ts"), "utf8").includes("+ 30"));
 
-      // Undo via MCP
+      // Undo via MCP (explicit json format still supported)
       const undoRes = await call("tools/call", {
         name: "layers_undo",
-        arguments: { snapshot_id: applyData.snapshot_id },
+        arguments: { snapshot_id: snapMatch[1], format: "json" },
       });
       const undoData = JSON.parse(undoRes.result.content[0].text);
       assert.equal(undoData.status, "ok");
       assert.ok(fs.readFileSync(path.join(dir, "src/engine.ts"), "utf8").includes("+ 25"));
+
+      // Compact outline & symbol-annotated grep via MCP
+      const outlineRes = await call("tools/call", {
+        name: "layers_expand",
+        arguments: { mode: "outline", file: "src/engine.ts" },
+      });
+      assert.equal(outlineRes.result.isError, false);
+      assert.ok(outlineRes.result.content[0].text.includes("src/engine.ts::PaymentEngine.charge"));
+
+      const grepRes = await call("tools/call", {
+        name: "layers_expand",
+        arguments: { mode: "grep", query: "amountCents" },
+      });
+      assert.equal(grepRes.result.isError, false);
+      assert.ok(
+        grepRes.result.content[0].text.includes("[src/engine.ts::PaymentEngine.charge]"),
+        `expected symbol-annotated grep: ${grepRes.result.content[0].text}`
+      );
 
       // Sandbox guard: passing an unauthorized root is rejected with -32602
       const blocked = await call("tools/call", {
@@ -328,6 +349,100 @@ describe("layers Phase 3 (MCP, V8 coverage, Hybrid RRF)", () => {
         daemon.index.getReferencedBy("src/engine.ts::PaymentEngine.charge").length >= 1,
         "reverse edges restored after delete -> undo"
       );
+    } finally {
+      daemon.host.dispose();
+    }
+  });
+
+  it("supports paired exact identifier search, PPR, container skeletonization, exclude_ids, and semantic scope filtering", async () => {
+    const dir = makeIndirectRepo();
+    dirs.push(dir);
+
+    // Create a large (>75 line) class + an interface with a property colliding with a module const
+    const fillerMethods = Array.from({ length: 18 }, (_, i) =>
+      `  helper${i}(v: number): number {\n    const a = v + ${i};\n    return a * 2;\n  }`
+    ).join("\n\n");
+    fs.writeFileSync(
+      path.join(dir, "src/big.ts"),
+      `export const coerce = {\n  string: (x: unknown) => String(x),\n  number: (x: unknown) => Number(x),\n};\n\nexport interface BigConfig {\n  coerce: boolean;\n  limit: number;\n}\n\nexport class BigProcessor {\n  _parse(input: string, cfg: BigConfig): string {\n    return cfg.coerce ? input.trim() : input;\n  }\n\n${fillerMethods}\n}\n`
+    );
+
+    // Excluded directory (e.g. deno/) with a duplicate test file should NOT be indexed
+    fs.mkdirSync(path.join(dir, "deno"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "deno/dup.test.ts"),
+      `const _parse = "noise";\nexport const dupNoise = _parse;\n`
+    );
+    fs.writeFileSync(
+      path.join(dir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2023",
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          strict: true,
+          skipLibCheck: true,
+          noEmit: true,
+          rewriteRelativeImportExtensions: true,
+          erasableSyntaxOnly: true,
+        },
+        include: ["src/**/*.ts", "test/**/*.ts"],
+        exclude: ["deno"],
+      })
+    );
+
+    const daemon = new LayersDaemon(dir, 0);
+    await daemon.ready();
+    try {
+      // 1. Excluded deno/ test file is not indexed
+      assert.equal(daemon.index.getFileSymbols("deno/dup.test.ts").length, 0);
+
+      // 2. Paired container + member query ("BigProcessor _parse BigConfig") finds both exact symbols at top
+      const hits = daemon.index.searchHybrid("BigProcessor _parse BigConfig", 6);
+      assert.ok(
+        hits.slice(0, 3).some((h) => h.id === "src/big.ts::BigProcessor._parse"),
+        `expected BigProcessor._parse in top 3: ${JSON.stringify(hits)}`
+      );
+      assert.ok(
+        hits.slice(0, 4).some((h) => h.id === "src/big.ts::BigConfig"),
+        `expected BigConfig in top 4: ${JSON.stringify(hits)}`
+      );
+
+      // 3. Semantic scope filtering: BigConfig has property `coerce: boolean` but must NOT pull in `export const coerce`
+      const cfgSym = daemon.index.getSymbol("src/big.ts::BigConfig");
+      assert.ok(cfgSym);
+      const cfgScope = await daemon.host.extractEnclosingScope(cfgSym, daemon.index);
+      assert.ok(!cfgScope || !cfgScope.includes("export const coerce"), `unexpected const coerce in BigConfig scope: ${cfgScope}`);
+
+      // 4. Oversized container BigProcessor is skeletonized in slice when alongside other seeds
+      const slice = await daemon.slicer.buildSlice({
+        seeds: ["src/big.ts::BigProcessor", "src/big.ts::BigConfig"],
+        budget: 2000,
+      });
+      assert.ok(
+        slice.skeletons?.some((sk) => sk.id === "src/big.ts::BigProcessor"),
+        `expected BigProcessor to be skeletonized: ${JSON.stringify({ ed: slice.editable.map((e) => e.id), sk: slice.skeletons?.map((s) => s.id) })}`
+      );
+
+      // 5. exclude_ids omits already-seen symbols from follow-up slices
+      const followUp = await daemon.slicer.buildSlice({
+        query: "BigProcessor _parse BigConfig",
+        exclude_ids: ["src/big.ts::BigConfig", "src/big.ts::BigProcessor._parse"],
+        budget: 2000,
+      });
+      assert.ok(!followUp.editable.some((e) => e.id === "src/big.ts::BigConfig"));
+      assert.ok(!followUp.editable.some((e) => e.id === "src/big.ts::BigProcessor._parse"));
+
+      // 6. Workspace-wide RepoMap outline returns PageRank-ranked symbols
+      const repoOutline = await daemon.slicer.expand({ mode: "outline", limit: 10 });
+      assert.equal(repoOutline.scope, "workspace");
+      assert.ok(repoOutline.symbols.length > 0);
+
+      // 7. Grep honors `file` parameter as filter and annotates matches with enclosing symbol IDs
+      const fileGrep = await daemon.slicer.expand({ mode: "grep", file: "src/big.ts", query: "trim" });
+      assert.ok(fileGrep.matches.length >= 1);
+      assert.ok(fileGrep.matches.every((m) => m.file === "src/big.ts"));
+      assert.ok(fileGrep.matches.some((m) => m.symbol === "src/big.ts::BigProcessor._parse"));
     } finally {
       daemon.host.dispose();
     }

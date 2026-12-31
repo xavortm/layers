@@ -1,8 +1,21 @@
 #!/usr/bin/env node
 import path from "node:path";
 import readline from "node:readline";
-import { ensureDaemon, formatCompactSlice, requestDaemon } from "./client.js";
-import { SliceResponse } from "./types.js";
+import {
+  ensureDaemon,
+  formatCompactApply,
+  formatCompactExpand,
+  formatCompactRefactor,
+  formatCompactSlice,
+  formatCompactUndo,
+  requestDaemon,
+} from "./client.js";
+import {
+  ApplyEditsResponse,
+  RefactorResponse,
+  SliceResponse,
+  UndoResponse,
+} from "./types.js";
 import { canonicalRoot } from "./util.js";
 
 const MCP_PROTOCOL_VERSION = "2024-11-05";
@@ -28,6 +41,11 @@ const TOOLS = [
           items: { type: "string" },
           description: "Explicit symbol IDs (e.g. src/orders/order-service.ts::OrderService.placeOrder or pkg/orders/service.go::OrderService.PlaceOrder)",
         },
+        exclude_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Symbol IDs already in context to omit from this slice (prevents redundant re-sending)",
+        },
         budget: { type: "number", description: "Max token budget (default 2200)" },
         include_callers: {
           type: "boolean",
@@ -41,12 +59,12 @@ const TOOLS = [
   {
     name: "layers_expand",
     description:
-      "Escape hatch to expand specific symbol bodies, full types, paginated callers, raw file line ranges, or raw text grep across any file (including JSON/YAML/SQL/Prisma).",
+      "Expand symbol bodies, AST outlines/skeletons (file, class/struct, or workspace RepoMap), full types, paginated callers, call paths, raw file line ranges, or symbol-annotated workspace grep.",
     inputSchema: {
       type: "object",
       required: ["mode"],
       properties: {
-        mode: { type: "string", enum: ["body", "contract", "types", "callers", "raw", "grep", "path"] },
+        mode: { type: "string", enum: ["body", "contract", "types", "callers", "raw", "grep", "path", "outline"] },
         ids: { type: "array", items: { type: "string" } },
         file: { type: "string" },
         range: { type: "array", items: { type: "number" }, minItems: 2, maxItems: 2 },
@@ -57,6 +75,7 @@ const TOOLS = [
         max_depth: { type: "number", description: "Max hops for mode='path' (default 6)" },
         limit: { type: "number" },
         offset: { type: "number" },
+        format: { type: "string", enum: ["compact", "json"], description: "Output format (default compact)" },
         root: { type: "string", description: "Optional workspace root directory" },
       },
     },
@@ -74,7 +93,7 @@ const TOOLS = [
           items: {
             type: "object",
             description:
-              "One of: {op:'patch', id, sha, edits:[{target, replacement}]} | {op:'replace', id, sha, code} | {op:'import', file, statement} | {op:'create', file, position:'top'|'bottom'|'after:<id>'|'inside:<id>', code} | {op:'delete', id, sha}",
+              "One of: {op:'patch', id, sha, target, replacement} | {op:'patch', id, sha, edits:[{target, replacement}]} | {op:'replace', id, sha, code} | {op:'import', file, statement} | {op:'create', file, position:'top'|'bottom'|'after:<id>'|'inside:<id>', code} | {op:'delete', id, sha}",
           },
         },
         auto_imports: { type: "boolean", description: "Auto-insert unambiguous imports (default true)" },
@@ -83,6 +102,7 @@ const TOOLS = [
           enum: ["types", "tests", "tests_all", "none"],
           description: "Verification level after applying edits (default 'types')",
         },
+        format: { type: "string", enum: ["compact", "json"], description: "Output format (default compact)" },
         root: { type: "string", description: "Optional workspace root directory" },
       },
     },
@@ -97,6 +117,7 @@ const TOOLS = [
         op: { type: "string", enum: ["rename"] },
         id: { type: "string", description: "Symbol ID to rename" },
         new_name: { type: "string", description: "New valid identifier" },
+        format: { type: "string", enum: ["compact", "json"], description: "Output format (default compact)" },
         root: { type: "string", description: "Optional workspace root directory" },
       },
     },
@@ -109,6 +130,7 @@ const TOOLS = [
       properties: {
         snapshot_id: { type: "string" },
         force: { type: "boolean" },
+        format: { type: "string", enum: ["compact", "json"], description: "Output format (default compact)" },
         root: { type: "string", description: "Optional workspace root directory" },
       },
     },
@@ -214,12 +236,11 @@ async function handleRequest(
       const socketPath = await ensureDaemon(targetRoot);
 
       let endpoint: string;
-      let payload: unknown = args;
-      let formatSlice = false;
+      const payload: unknown = args;
+      const useCompact = args.format !== "json";
 
       if (name === "layers_slice") {
         endpoint = "/slice";
-        formatSlice = args.format !== "json";
       } else if (name === "layers_expand") {
         endpoint = "/expand";
       } else if (name === "layers_apply") {
@@ -246,10 +267,23 @@ async function handleRequest(
         typeof dataObj.error === "string" ||
         dataObj.status === "aborted" ||
         dataObj.status === "error";
-      const text =
-        !isError && formatSlice
-          ? formatCompactSlice(res.data as SliceResponse)
-          : JSON.stringify(res.data);
+
+      let text: string;
+      if (!useCompact) {
+        text = JSON.stringify(res.data);
+      } else if (name === "layers_slice" && !isError) {
+        text = formatCompactSlice(res.data as SliceResponse);
+      } else if (name === "layers_expand") {
+        text = formatCompactExpand(String(args.mode ?? ""), res.data);
+      } else if (name === "layers_apply") {
+        text = formatCompactApply(res.data as ApplyEditsResponse);
+      } else if (name === "layers_refactor") {
+        text = formatCompactRefactor(res.data as RefactorResponse);
+      } else if (name === "layers_undo") {
+        text = formatCompactUndo(res.data as UndoResponse);
+      } else {
+        text = JSON.stringify(res.data);
+      }
 
       return send({
         jsonrpc: "2.0",

@@ -2,41 +2,48 @@
 
 A local **MCP server + hot language daemon (`layersd`)** for **TypeScript and Go** codebases.
 
-Instead of feeding LLMs entire 1,000+ line files, `layers` keeps a resident AST + type-checker daemon per workspace (polyglot-ready) and serves token-budgeted symbol slices, within-symbol targeted patches, auto-imports, incremental typechecks, targeted test runs, and CPU-side multi-file renames.
+Instead of feeding LLMs entire 1,000+ line files, `layers` keeps a resident AST + type-checker daemon per workspace (polyglot-ready) and serves token-budgeted symbol slices (with BM25F + exact/paired identifier search + hub-discounted Personalized PageRank + intra-symbol folding), AST outlines/skeletons, within-symbol targeted patches, auto-imports, incremental typechecks, targeted test runs, and CPU-side multi-file renames.
 
-> Best for **large files (500–3,000+ LOC)** and **multi-file refactors**. For small files (<400 LOC), standard `read_file` / `edit_file` is already fast.
+---
+
+## When to Use `layers` (Honest Guide)
+
+| Best Fit (`layers` wins) | Skip It (standard `read_file` / `edit_file` wins) |
+|---|---|
+| **Large files (500–5,500+ LOC)** where you need to understand & edit symbols without reading huge files | **Small files (<400 LOC)** — reading 2–4 small files in parallel is faster and cheaper |
+| **Multi-file refactors & dependency chasing** (callers, types, implementations, tests across many files) | **Exact file + line already known** for a quick 1–2 file edit via `grep` + ranged `read_file` |
+| **Native MCP mode** (parallel tool calls, zero shell quoting overhead) | **Unsupported languages** (currently TypeScript & Go only) |
 
 ---
 
 ## Benchmarks
 
-Side-by-side isolated runs comparing **Raw 2D files** (`read_file` / `edit_file` / CLI) vs **`layers` MCP** across 3 multi-file tasks per language (100% pass rate on all runs):
+All runs are isolated side-by-side comparisons on `Gemini Hydrogen (Medium)` with **100% pass rate** (typecheck + tests). We keep **both wins and losses** so you can see where `layers` helps and where Raw 2D is still better. Raw JSON data lives in [benchmarks/](benchmarks/).
 
-### TypeScript (`enterprise-erp` — 12,093 LOC, 26 files)
+### 1. Multi-File Large Repos (1,000–1,900 LOC/file)
 
-| Metric (3 tasks) | Raw 2D | `layers` | Delta |
-|---|---:|---:|---:|
-| **Turns** | 21 | **18** | **-14.3%** |
-| **Tool Calls** | 38 | **16** | **-57.9%** |
-| **Uncached Input Tokens** | 99,649 | **71,518** | **-28.2%** |
-| **Total Input Tokens** | 419,571 | **264,420** | **-37.0%** *(up to -53%)* |
+| Suite | Tasks | Metric | Raw 2D | `layers` | Delta |
+|---|---|---|---:|---:|---:|
+| **`enterprise-erp`** *(12,093 LOC TS, 26 files)* | 3 multi-file tasks | Turns / Tool Calls | 21 / 38 | **18 / 16** | **-14.3% / -57.9%** |
+| | | Uncached / Total Input | 99,649 / 419,571 | **71,518 / 264,420** | **-28.2% / -37.0%** *(up to -53%)* |
+| **`go-erp`** *(8,089 LOC Go, 1k–1.9k LOC/file)* | 3 multi-file tasks | Turns | 19 | **17** | **-10.5%** |
+| | | Uncached / Total Input | 105,083 / 438,782 | **81,650 / 314,943** | **-22.3% / -28.2%** *(up to -40%)* |
 
-### Go (`go-erp` — 8,089 LOC, 1,000–1,900 LOC/file)
+### 2. Real Open-Source Large Files (Understand + Edit + Test)
 
-| Metric (3 tasks) | Raw 2D | `layers` MCP | Delta |
-|---|---:|---:|---:|
-| **Turns** | 19 | **17** | **-10.5%** |
-| **Uncached Input Tokens** | 105,083 | **81,650** | **-22.3%** *(up to -33.8%)* |
-| **Total Input Tokens** | 438,782 | **314,943** | **-28.2%** *(up to -40.1%)* |
+| Repo & Task | Mode | Turns | Tools | Uncached Input | Total Input | Time | Winner |
+|---|---|---:|---:|---:|---:|---:|---|
+| **[`valyala/fasthttp`](https://github.com/valyala/fasthttp)** *(5,507L `header.go`, 100+ files — `Peek` + `HasHeader`)* | Raw 2D vs `layers` CLI | 12 → **7** (-41.7%) | 13 → **7** (-46.2%) | 42,848 → **35,162** (-17.9%) | 201,406 → **155,722** (-22.7%) | 38s → **33s** (-13.2%) | **`layers`** *(all 6 metrics)* |
+| **[`colinhacks/zod`](https://github.com/colinhacks/zod)** *(5,477L `src/types.ts` — `ZodString.noWhitespace`)* | Raw 2D vs `layers` MCP | 7 → 7 (0%) | 10 → 11 (+10%) | 35,679 → **30,151** (-15.5%) | 164,443 → **143,801** (-12.6%) | 34s → **29s** (-14.7%) | **`layers`** *(tokens & speed)* |
+| **[`tidwall/gjson`](https://github.com/tidwall/gjson)** *(3,846L `gjson.go` — `@count` modifier)* | Raw 2D vs `layers` MCP | 9 → **8** (-11.1%) | 14 → 15 (+7%) | 36,451 → **33,899** (-7.0%) | 172,024 → **171,834** (-0.1%) | 54s → 55s (+2%) | **`layers`** *(slight edge)* |
 
-### Real OSS Large Files (Understand + Edit + Test, Cold Session)
+### 3. Where Raw 2D Won (Honest Losses)
 
-| Repo & File | Metric | Raw 2D | `layers` MCP | Delta |
+| Repo & Task | Why Raw 2D Won | Raw 2D | `layers` | Delta |
 |---|---|---:|---:|---:|
-| **[`colinhacks/zod`](https://github.com/colinhacks/zod)** *(5,477-line `src/types.ts`)* | Uncached / Total Input | 35,679 / 164,443 | **32,990 / 151,744** | **-7.5% / -7.7%** |
-| **[`tidwall/gjson`](https://github.com/tidwall/gjson)** *(3,846-line `gjson.go`)* | Turns / Uncached Input | 9 / 36,451 | **8 / 33,899** | **-11.1% / -7.0%** |
-
-*Both OSS runs include one-time cold MCP schema loading + daemon boot; multi-file refactors show the largest gains (-28% to -37% total input tokens). Raw data in [benchmarks/](benchmarks/).*
+| **Small files (~150 LOC/file)** *(`ledger-api` + `task-engine`, 4 tasks)* | Reading small files in parallel is cheaper than slice/tool round-trips | 27 turns / 100k uncached / 76s | 43 turns / 149k uncached / 129s | +59% turns / +49% uncached |
+| **`enterprise-erp` `purchaseOrderRef`** *(5 files, exact paths named in prompt, CLI)* | Prompt already named every file; parallel `read_file` + `edit_file` beat sequential shell CLI | 9 turns / 35.8k uncached / 30s | 11 turns / 42.3k uncached / 42s | +22% turns / +18% uncached |
+| **Unseen single-file CLI runs** *(`zod-number`, `fasthttp-IsSuccess`, pre-CLI-fix)* | CLI flag friction (`--ids` vs `--id`, `--help`) cost 2–5 retry turns *(fixed in `src/cli.ts`)* | 7t / 29.6k & 6t / 25.8k | 13t / 48.3k & 8t / 38.4k | +49–63% uncached |
 
 ---
 
@@ -73,9 +80,9 @@ Use `--allow-roots /path/a,/path/b` to allow a single MCP server to serve multip
 
 ## MCP Tools
 
-- **`layers_slice`** — Token-budgeted working slice: editable symbol bodies + enclosing scope, referenced types, callee contracts, linked tests, callers, and git co-change hints.
-- **`layers_apply`** — Batched AST-addressed edits (`patch`, `replace`, `create`, `delete`, `import`) with syntax validation, auto-imports, incremental typecheck, and optional `verify: "tests" | "tests_all"`.
+- **`layers_slice`** — Token-budgeted working slice: editable symbol bodies (auto-folding giant >90-line functions & skeletonizing oversized containers), enclosing scope, referenced types, callee contracts, linked tests, callers, git co-change hints, and `exclude_ids`.
+- **`layers_apply`** — Batched AST-addressed edits (`patch` with single-hunk shorthand or multi-hunk `edits`, `replace`, `create`, `delete`, `import`) with syntax validation, auto-imports, incremental typecheck, and optional `verify: "tests" | "tests_all"`.
 - **`layers_refactor`** — Compiler-grade multi-file symbol rename on CPU.
-- **`layers_expand`** — Escape hatch for symbol bodies, full types, callers, shortest call path, raw line ranges, or workspace grep.
+- **`layers_expand`** — Escape hatch for symbol bodies (scope-deduplicated), AST `outline` (file, container, or workspace RepoMap), full types, callers, shortest call path, raw line ranges, or symbol-annotated workspace `grep`.
 - **`layers_index_tests`** — Builds a dynamic `symbol -> test` map via V8 coverage (TS) or `go test -coverprofile` (Go).
 - **`layers_undo`** — Restores pre-edit snapshots safely without clobbering external edits.

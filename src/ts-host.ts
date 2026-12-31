@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
-import { canonicalRoot } from "./util.js";
+import { canonicalRoot, globToRegExp } from "./util.js";
 
 const IGNORED_DIRS = new Set([
   "node_modules",
@@ -125,6 +125,7 @@ export class HotTsHost {
     const fileSet = new Set<string>();
     const mergedPaths: ts.MapLike<string[]> = {};
     const visitedConfigs = new Set<string>();
+    const excludeRegexes: RegExp[] = [];
 
     const loadConfigRecursive = (cfgPath: string, depth: number, isRoot: boolean) => {
       const absCfg = path.resolve(cfgPath);
@@ -135,6 +136,19 @@ export class HotTsHost {
       if (readRes.error) return;
       const cfgDir = path.dirname(absCfg);
       const parsed = ts.parseJsonConfigFileContent(readRes.config, ts.sys, cfgDir);
+
+      if (isRoot && Array.isArray(readRes.config?.exclude)) {
+        for (const pat of readRes.config.exclude as unknown[]) {
+          if (typeof pat !== "string" || !pat.trim()) continue;
+          const norm = pat.replace(/^\.\//, "").replace(/\/+$/, "");
+          // Never exclude test patterns — we explicitly merge workspace tests
+          if (/\b(test|spec)\b/i.test(norm)) continue;
+          const relFromRoot = path.relative(this.rootDir, path.resolve(cfgDir, norm)).split(path.sep).join("/");
+          if (!relFromRoot || relFromRoot.startsWith("..")) continue;
+          excludeRegexes.push(globToRegExp(relFromRoot));
+          excludeRegexes.push(globToRegExp(`${relFromRoot}/**`));
+        }
+      }
 
       if (isRoot) {
         options = { ...parsed.options, noEmit: true };
@@ -196,11 +210,13 @@ export class HotTsHost {
       options.paths = { ...rebased, ...(options.paths ?? {}) };
     }
 
-    // Always include workspace *.test.ts / *.spec.ts files (or all TS files if no tsconfig / solution tsconfig had files: [])
+    // Always include workspace *.test.ts / *.spec.ts files (respecting non-test tsconfig excludes like deno/ or examples/)
     const discovered = walkTsFiles(this.rootDir);
     const includeAllDiscovered = fileSet.size === 0;
     for (const f of discovered) {
       const abs = path.resolve(f);
+      const rel = path.relative(this.rootDir, abs).split(path.sep).join("/");
+      if (excludeRegexes.some((re) => re.test(rel))) continue;
       if (includeAllDiscovered || /\.(test|spec)\.(ts|tsx|mts|cts)$/.test(abs)) {
         fileSet.add(abs);
       }

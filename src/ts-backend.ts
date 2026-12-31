@@ -219,24 +219,26 @@ export class TsBackend implements LanguageBackend {
       }
     }
 
-    // 2. Module-local referenced consts (not the symbol itself, and not already editable in slice)
+    // 2. Module-local referenced consts (use actual semantic references, not naive text collisions)
     const localConsts: string[] = [];
     let constLines = 0;
+    const semanticRefs = new Set(index.getReferences(sym.id));
+    const isTypeOnlyDecl = sym.kind === "interface" || sym.kind === "type" || sym.kind === "enum";
     for (const stmt of sf.statements) {
       if (!ts.isVariableStatement(stmt)) continue;
       if (stmt.getStart(sf) >= sym.start && stmt.getEnd() <= sym.end) continue;
       const decls = stmt.declarationList.declarations;
-      if (
-        omitLocalSymbolIds &&
-        decls.some(
-          (d) => ts.isIdentifier(d.name) && omitLocalSymbolIds.has(`${sym.file}::${d.name.text}`)
-        )
-      ) {
+      const declIds = decls
+        .filter((d) => ts.isIdentifier(d.name))
+        .map((d) => `${sym.file}::${(d.name as ts.Identifier).text}`);
+      if (omitLocalSymbolIds && declIds.some((id) => omitLocalSymbolIds.has(id))) {
         continue;
       }
-      const referenced = decls.some(
-        (d) => ts.isIdentifier(d.name) && codeTokens.has(d.name.text)
-      );
+      const isIndexedLocal = declIds.some((id) => index.getSymbol(id) !== undefined);
+      const referenced = isIndexedLocal
+        ? declIds.some((id) => semanticRefs.has(id))
+        : !isTypeOnlyDecl &&
+          decls.some((d) => ts.isIdentifier(d.name) && codeTokens.has(d.name.text));
       if (!referenced) continue;
       const txt = stmt.getText(sf);
       const lineCount = txt.split("\n").length;
@@ -267,7 +269,18 @@ export class TsBackend implements LanguageBackend {
           const fields: string[] = [];
           for (const m of clsNode.members) {
             if (ts.isPropertyDeclaration(m)) {
-              fields.push("  " + m.getText(sf));
+              if (
+                m.initializer &&
+                (ts.isArrowFunction(m.initializer) || ts.isFunctionExpression(m.initializer)) &&
+                m.initializer.body &&
+                ts.isBlock(m.initializer.body)
+              ) {
+                const head = sf.text.slice(m.getStart(sf), m.initializer.body.getStart(sf)).trim();
+                fields.push("  " + head + " { ... };");
+              } else {
+                const txt = m.getText(sf);
+                fields.push("  " + (txt.split("\n").length > 4 ? txt.split("\n")[0] + " /* ... */" : txt));
+              }
             } else if (ts.isConstructorDeclaration(m) && !isSelfCtor) {
               const cEnd = m.body ? m.body.getStart(sf) : m.getEnd();
               fields.push("  " + sf.text.slice(m.getStart(sf), cEnd).trim() + " { ... }");

@@ -11,6 +11,7 @@ import {
   ExpandRequest,
   IndexedSymbol,
   ReadSymbolRequest,
+  SkeletonSliceItem,
   SliceRequest,
   SliceResponse,
   SymbolKind,
@@ -21,12 +22,14 @@ import {
   estimateTokens,
   globToRegExp,
   toAbsPath,
+  tokenizeForSearch,
   toPosixRel,
   WORKSPACE_IGNORED_DIRS,
 } from "./util.js";
 
 const TYPE_KINDS = new Set<SymbolKind>(["interface", "trait", "type", "enum", "struct", "class"]);
 const IMPLEMENTABLE_KINDS = new Set<SymbolKind>(["interface", "trait"]);
+const CONTAINER_KINDS = new Set<SymbolKind>(["class", "struct", "interface", "namespace", "module"]);
 
 export class Slicer {
   constructor(
@@ -37,12 +40,13 @@ export class Slicer {
 
   async buildSlice(req: SliceRequest): Promise<SliceResponse> {
     const budget = Math.max(req.budget ?? 2200, 400);
+    const excludeSet = new Set<string>(req.exclude_ids ?? []);
     const seedIds: string[] = [];
     const seenSeeds = new Set<string>();
 
     if (req.seeds) {
       for (const s of req.seeds) {
-        if (this.index.getSymbol(s) && !seenSeeds.has(s)) {
+        if (this.index.getSymbol(s) && !seenSeeds.has(s) && !excludeSet.has(s)) {
           seedIds.push(s);
           seenSeeds.add(s);
         }
@@ -50,16 +54,18 @@ export class Slicer {
     }
 
     if (req.query) {
-      const hits = this.index.searchHybrid(req.query, 8);
+      const hits = this.index.searchHybrid(req.query, 12);
       for (const h of hits) {
-        if (!seenSeeds.has(h.id) && seedIds.length < 6) {
+        if (!seenSeeds.has(h.id) && !excludeSet.has(h.id) && seedIds.length < 6) {
           seedIds.push(h.id);
           seenSeeds.add(h.id);
         }
       }
     }
 
-    let targetIds = await this.computeConnectedTargets(seedIds);
+    let targetIds = (await this.computeConnectedTargets(seedIds)).filter(
+      (id) => !excludeSet.has(id)
+    );
 
     const explicitSeeds = new Set<string>(req.seeds ?? []);
     const collectTargetedParents = (ids: string[]): Set<string> => {
@@ -98,10 +104,16 @@ export class Slicer {
       }
     }
 
-    const editableBudget = Math.floor(budget * 0.6);
+    const editableBudget = Math.floor(budget * 0.72);
+    const queryTerms = req.query
+      ? Array.from(new Set(tokenizeForSearch(req.query))).filter((t) => t.length >= 3)
+      : [];
 
     const editable: EditableSliceItem[] = [];
     const editableSet = new Set<string>();
+    const skeletons: SkeletonSliceItem[] = [];
+    const skeletonSet = new Set<string>();
+    const overflowContracts: ContractSliceItem[] = [];
     const plannedTargetSet = new Set<string>(targetIds);
     const shownScopeStateByFile = new Map<
       string,
@@ -109,11 +121,53 @@ export class Slicer {
     >();
     let usedTokens = 0;
 
-    // Tier 1: Editable targets
+    // Tier 1: Editable targets (with automatic AST skeletonization for oversized containers
+    // and query-focused intra-symbol folding for giant functions/methods)
     let tier1Used = 0;
+    let tier1Lines = 0;
+    // Keep default slices under ~250 lines so MCP clients don't truncate inline output into a temp file
+    const maxTier1Lines = Math.max(180, Math.floor(budget / 14));
+    const isSoleExplicitSeed = (id: string) =>
+      explicitSeeds.size === 1 && explicitSeeds.has(id) && targetIds.length === 1;
+
     for (const id of targetIds) {
       const sym = this.index.getSymbol(id);
       if (!sym) continue;
+
+      const lineCount = sym.endLine - sym.startLine + 1;
+      const children = CONTAINER_KINDS.has(sym.kind) ? this.index.getChildren(sym.id) : [];
+      if (
+        children.length > 0 &&
+        !isSoleExplicitSeed(id) &&
+        (lineCount > 70 || estimateTokens(sym.code) > editableBudget * 0.6)
+      ) {
+        const skelText = this.buildContainerSkeleton(sym, children);
+        const skelCost = estimateTokens(skelText) + 15;
+        const skelLines = skelText.split("\n").length;
+        if (
+          (tier1Used + skelCost <= editableBudget && tier1Lines + skelLines <= maxTier1Lines) ||
+          (editable.length === 0 && skeletons.length === 0)
+        ) {
+          skeletons.push({
+            id: sym.id,
+            kind: sym.kind,
+            file: sym.file,
+            lines: [sym.startLine, sym.endLine],
+            skeleton: skelText,
+          });
+          skeletonSet.add(id);
+          tier1Used += skelCost;
+          tier1Lines += skelLines;
+        } else {
+          overflowContracts.push({
+            id: sym.id,
+            kind: sym.kind,
+            signature: `${sym.signature} /* L${sym.startLine}-${sym.endLine}, ${children.length} members; expand outline */`,
+          });
+        }
+        continue;
+      }
+
       const item = await this.toEditableItem(sym, plannedTargetSet);
       let effectiveScope = "";
       if (item.enclosing_scope) {
@@ -127,8 +181,51 @@ export class Slicer {
           new Set(state.imports)
         );
       }
-      const cost = estimateTokens(item.code) + estimateTokens(effectiveScope) + 20;
-      if (editable.length > 0 && tier1Used + cost > editableBudget) break;
+      let cost = estimateTokens(item.code) + estimateTokens(effectiveScope) + 20;
+      let itemLines =
+        item.code.split("\n").length + (effectiveScope ? effectiveScope.split("\n").length + 1 : 0) + 2;
+
+      // Intra-symbol query-focused folding for giant functions (>90 lines) that would
+      // otherwise overflow the slice budget/line cap or crowd out sibling targets.
+      const remainingTier1 = editableBudget - tier1Used;
+      if (
+        !isSoleExplicitSeed(id) &&
+        lineCount > 90 &&
+        (cost > remainingTier1 ||
+          cost > Math.floor(editableBudget * 0.55) ||
+          tier1Lines + itemLines > maxTier1Lines)
+      ) {
+        const commentPrefix = this.backend.getLineCommentPrefix(sym.file);
+        const folded = foldLargeSymbolCode(
+          sym.code,
+          sym.startLine,
+          sym.id,
+          queryTerms,
+          commentPrefix
+        );
+        const foldedCost = estimateTokens(folded) + estimateTokens(effectiveScope) + 20;
+        const foldedLines =
+          folded.split("\n").length + (effectiveScope ? effectiveScope.split("\n").length + 1 : 0) + 2;
+        if (
+          foldedCost < cost &&
+          (editable.length === 0 ||
+            (tier1Used + foldedCost <= editableBudget && tier1Lines + foldedLines <= maxTier1Lines))
+        ) {
+          item.code = folded;
+          cost = foldedCost;
+          itemLines = foldedLines;
+        }
+      }
+
+      if (editable.length > 0 && (tier1Used + cost > editableBudget || tier1Lines + itemLines > maxTier1Lines)) {
+        // Don't break — smaller high-value targets may still fit; record as contract so LLM sees it exists
+        overflowContracts.push({
+          id: sym.id,
+          kind: sym.kind,
+          signature: `${sym.signature} /* L${sym.startLine}-${sym.endLine}, ~${cost}tok; expand body */`,
+        });
+        continue;
+      }
       if (item.enclosing_scope) {
         let state = shownScopeStateByFile.get(item.file);
         if (!state) {
@@ -140,10 +237,13 @@ export class Slicer {
       editable.push(item);
       editableSet.add(id);
       tier1Used += cost;
+      tier1Lines += itemLines;
     }
     usedTokens += tier1Used;
 
-    // Tier 2: Referenced types (depth 1, 25-line cap)
+    // Tier 2: Referenced types (depth 1, 20-line cap)
+    const maxTotalLines = 265;
+    let totalLines = tier1Lines + 6;
     const typesBudget = Math.max(
       Math.floor(budget * 0.15),
       Math.floor(Math.max(0, budget - usedTokens) * 0.4)
@@ -153,21 +253,29 @@ export class Slicer {
     let tier2Used = 0;
     for (const id of editableSet) {
       for (const tId of this.index.getUsedTypes(id)) {
-        if (seenTypes.has(tId) || editableSet.has(tId)) continue;
+        if (seenTypes.has(tId) || editableSet.has(tId) || skeletonSet.has(tId) || excludeSet.has(tId)) continue;
         const tSym = this.index.getSymbol(tId);
         if (!tSym || !TYPE_KINDS.has(tSym.kind)) continue;
         seenTypes.add(tId);
         const commentPrefix = this.backend.getLineCommentPrefix(tSym.file);
-        const { code, truncated } = truncateLines(tSym.code, 25, tSym.id, commentPrefix);
+        const { code, truncated } = truncateLines(tSym.code, 20, tSym.id, commentPrefix);
         const cost = estimateTokens(code) + 10;
-        if (tier2Used + cost > typesBudget || usedTokens + tier2Used + cost > budget) continue;
+        const tLines = code.split("\n").length + 1;
+        if (
+          tier2Used + cost > typesBudget ||
+          usedTokens + tier2Used + cost > budget ||
+          totalLines + tLines > maxTotalLines
+        ) {
+          continue;
+        }
         types.push({ id: tSym.id, code, truncated });
         tier2Used += cost;
+        totalLines += tLines;
       }
     }
     usedTokens += tier2Used;
 
-    // Tier 3: 1-hop callee contracts (signatures only)
+    // Tier 3: 1-hop callee contracts (signatures only) + overflowed target contracts
     const calleesBudget = Math.max(
       Math.floor(budget * 0.12),
       Math.floor(Math.max(0, budget - usedTokens) * 0.45)
@@ -175,16 +283,26 @@ export class Slicer {
     const callees: ContractSliceItem[] = [];
     const seenCallees = new Set<string>();
     let tier3Used = 0;
+    for (const ov of overflowContracts) {
+      if (seenCallees.has(ov.id) || editableSet.has(ov.id) || skeletonSet.has(ov.id)) continue;
+      const cost = estimateTokens(ov.signature) + 10;
+      if (tier3Used + cost > calleesBudget || usedTokens + tier3Used + cost > budget || totalLines + 1 > maxTotalLines) continue;
+      seenCallees.add(ov.id);
+      callees.push(ov);
+      tier3Used += cost;
+      totalLines += 1;
+    }
     for (const id of editableSet) {
       for (const refId of this.index.getReferences(id)) {
-        if (seenCallees.has(refId) || editableSet.has(refId) || seenTypes.has(refId)) continue;
+        if (seenCallees.has(refId) || editableSet.has(refId) || skeletonSet.has(refId) || seenTypes.has(refId) || excludeSet.has(refId)) continue;
         const rSym = this.index.getSymbol(refId);
         if (!rSym || rSym.kind === "test") continue;
         seenCallees.add(refId);
         const cost = estimateTokens(rSym.signature) + 10;
-        if (tier3Used + cost > calleesBudget || usedTokens + tier3Used + cost > budget) continue;
+        if (tier3Used + cost > calleesBudget || usedTokens + tier3Used + cost > budget || totalLines + 1 > maxTotalLines) continue;
         callees.push({ id: rSym.id, kind: rSym.kind, signature: rSym.signature });
         tier3Used += cost;
+        totalLines += 1;
       }
     }
     usedTokens += tier3Used;
@@ -205,14 +323,20 @@ export class Slicer {
         seenTests.add(testId);
         const item = await this.toEditableItem(testSym);
         const cost = estimateTokens(item.code) + estimateTokens(item.enclosing_scope ?? "") + 20;
+        const tLines =
+          item.code.split("\n").length +
+          (item.enclosing_scope ? item.enclosing_scope.split("\n").length + 1 : 0) +
+          2;
         if (
           usedTokens + tier4Used + cost > budget ||
+          totalLines + tLines > maxTotalLines ||
           (tests.length > 0 && tier4Used + cost > testsBudget)
         ) {
           continue;
         }
         tests.push(item);
         tier4Used += cost;
+        totalLines += tLines;
       }
     }
     usedTokens += tier4Used;
@@ -270,6 +394,7 @@ export class Slicer {
       estimated_tokens: usedTokens,
       seeds: seedIds,
       editable,
+      skeletons: skeletons.length > 0 ? skeletons : undefined,
       types,
       callees,
       tests,
@@ -278,7 +403,101 @@ export class Slicer {
     };
   }
 
+  private buildContainerSkeleton(sym: IndexedSymbol, children: IndexedSymbol[]): string {
+    const lines: string[] = [`${sym.signature} {`];
+    const sorted = [...children].sort((a, b) => a.startLine - b.startLine);
+    const cap = 45;
+    for (const c of sorted.slice(0, cap)) {
+      lines.push(`  ${c.signature}  // ${c.id} (L${c.startLine}-${c.endLine})`);
+    }
+    if (sorted.length > cap) {
+      lines.push(`  // +${sorted.length - cap} more members; expand(mode="outline", ids=["${sym.id}"])`);
+    }
+    lines.push("}");
+    return lines.join("\n");
+  }
+
+  private buildOutline(req: ExpandRequest): unknown {
+    const limit = req.limit ?? 80;
+    const offset = req.offset ?? 0;
+
+    if (req.ids && req.ids.length > 0) {
+      const items = req.ids
+        .map((id) => this.index.getSymbol(id))
+        .filter((s): s is IndexedSymbol => !!s)
+        .map((sym) => {
+          const children = this.index
+            .getChildren(sym.id)
+            .sort((a, b) => a.startLine - b.startLine);
+          const sliced = children.slice(offset, offset + limit);
+          return {
+            id: sym.id,
+            kind: sym.kind,
+            file: sym.file,
+            lines: [sym.startLine, sym.endLine] as [number, number],
+            signature: sym.signature,
+            total_members: children.length,
+            members: sliced.map((c) => ({
+              id: c.id,
+              kind: c.kind,
+              lines: [c.startLine, c.endLine] as [number, number],
+              signature: c.signature,
+            })),
+          };
+        });
+      return { mode: "outline", scope: "symbols", items };
+    }
+
+    if (req.file) {
+      const abs = toAbsPath(this.backend.rootDir, req.file);
+      const rel = toPosixRel(this.backend.rootDir, abs);
+      const allSyms = this.index
+        .getFileSymbols(rel)
+        .sort((a, b) => a.startLine - b.startLine);
+      const sliced = allSyms.slice(offset, offset + limit);
+      return {
+        mode: "outline",
+        scope: "file",
+        file: rel,
+        total_symbols: allSyms.length,
+        offset,
+        symbols: sliced.map((s) => ({
+          id: s.id,
+          kind: s.kind,
+          parentId: s.parentId,
+          lines: [s.startLine, s.endLine] as [number, number],
+          signature: s.signature,
+        })),
+      };
+    }
+
+    // Workspace-wide RepoMap: top PageRank-ranked non-test symbols grouped by file
+    const ranked = this.index
+      .getAllSymbols()
+      .filter((s) => s.kind !== "test" && !this.backend.isTestFile(s.file))
+      .map((s) => ({ sym: s, pr: this.index.getPageRank(s.id) }))
+      .sort((a, b) => b.pr - a.pr)
+      .slice(offset, offset + limit);
+    return {
+      mode: "outline",
+      scope: "workspace",
+      total_symbols: this.index.getAllSymbols().length,
+      offset,
+      symbols: ranked.map(({ sym }) => ({
+        id: sym.id,
+        kind: sym.kind,
+        file: sym.file,
+        lines: [sym.startLine, sym.endLine] as [number, number],
+        signature: sym.signature,
+      })),
+    };
+  }
+
   async expand(req: ExpandRequest): Promise<unknown> {
+    if (req.mode === "outline") {
+      return this.buildOutline(req);
+    }
+
     if (req.mode === "raw") {
       if (!req.file) return { error: "file is required for mode='raw'" };
       const abs = toAbsPath(this.backend.rootDir, req.file);
@@ -296,7 +515,7 @@ export class Slicer {
 
     if (req.mode === "grep") {
       if (!req.query) return { error: "query is required for mode='grep'" };
-      return this.grepWorkspace(req.query, req.glob, req.limit ?? 30);
+      return this.grepWorkspace(req.query, req.glob ?? req.file, req.limit ?? 30);
     }
 
     if (req.mode === "path") {
@@ -318,7 +537,21 @@ export class Slicer {
       const syms = ids
         .map((id) => this.index.getSymbol(id))
         .filter((s): s is IndexedSymbol => !!s);
-      const items = await Promise.all(syms.map((s) => this.toEditableItem(s)));
+      const omitSet = new Set(syms.map((s) => s.id));
+      const rawItems = await Promise.all(syms.map((s) => this.toEditableItem(s, omitSet)));
+      // Deduplicate enclosing_scope across items from the same file right at the source
+      // so both compact and JSON consumers avoid N× repeated imports/class headers.
+      const seenScopeByFile = new Map<string, { blocks: Set<string>; imports: Set<string> }>();
+      const items = rawItems.map((it) => {
+        if (!it.enclosing_scope) return it;
+        let state = seenScopeByFile.get(it.file);
+        if (!state) {
+          state = { blocks: new Set<string>(), imports: new Set<string>() };
+          seenScopeByFile.set(it.file, state);
+        }
+        const novel = deduplicateScopeBlocks(it.enclosing_scope, state.blocks, state.imports);
+        return { ...it, enclosing_scope: novel.length > 0 ? novel : undefined };
+      });
       return { items };
     }
 
@@ -478,13 +711,41 @@ export class Slicer {
         for (const bridge of aNeighbors) {
           if (bNeighbors.has(bridge) && !seen.has(bridge)) {
             const bSym = this.index.getSymbol(bridge);
-            if (bSym && bSym.kind !== "test") {
+            // Skip high-fan-in generic utility hubs (e.g. ForEach, Parse, logger) as bridges
+            if (bSym && bSym.kind !== "test" && this.index.getReferencedBy(bridge).length <= 12) {
               seen.add(bridge);
               ordered.push(bridge);
               break;
             }
           }
         }
+      }
+    }
+
+    // Personalized PageRank neighbor expansion: pull up to 2 tightly coupled non-test
+    // architectural neighbors (e.g. dispatchers/readers of shared state) that have strong
+    // bidirectional graph affinity to the seed set.
+    if (seedIds.length >= 2) {
+      const ppr = this.index.computePersonalizedPageRank(
+        seedIds.map((id, idx) => ({ id, score: 1 / (idx + 1) })),
+        8,
+        0.35
+      );
+      const candidates = Array.from(ppr.entries())
+        .filter(([id, score]) => {
+          if (seen.has(id) || score < 0.08) return false;
+          const s = this.index.getSymbol(id);
+          if (!s || s.kind === "test" || this.backend.isTestFile(s.file)) return false;
+          if (CONTAINER_KINDS.has(s.kind) && s.endLine - s.startLine > 70) return false;
+          return true;
+        })
+        .sort((a, b) => b[1] - a[1]);
+      let addedPpr = 0;
+      for (const [candId] of candidates) {
+        if (addedPpr >= 2) break;
+        seen.add(candId);
+        ordered.push(candId);
+        addedPpr++;
       }
     }
 
@@ -497,10 +758,10 @@ export class Slicer {
     limit = 30
   ): {
     query: string;
-    matches: Array<{ file: string; line: number; text: string }>;
+    matches: Array<{ file: string; line: number; symbol?: string; text: string }>;
     truncated: boolean;
   } {
-    const matches: Array<{ file: string; line: number; text: string }> = [];
+    const matches: Array<{ file: string; line: number; symbol?: string; text: string }> = [];
     const lowerQuery = query.toLowerCase();
     const globRegex = globFilter ? globToRegExp(globFilter) : undefined;
 
@@ -519,19 +780,36 @@ export class Slicer {
           const rel = toPosixRel(this.backend.rootDir, full);
           if (globRegex && !globRegex.test(rel)) continue;
           try {
-            const stat = fs.statSync(full);
-            if (stat.size > 512 * 1024) continue;
-            const text = fs.readFileSync(full, "utf8");
+            let text = this.backend.isSourceFile(rel)
+              ? this.backend.getFileText(full)
+              : undefined;
+            if (text === undefined) {
+              const stat = fs.statSync(full);
+              if (stat.size > 512 * 1024) continue;
+              text = fs.readFileSync(full, "utf8");
+            }
             if (text.includes("\0")) continue;
             const lines = text.split("\n");
+            let offset = 0;
+            const hasIndexedSyms = this.index.getFileSymbols(rel).length > 0;
             for (let i = 0; i < lines.length; i++) {
-              if (lines[i].toLowerCase().includes(lowerQuery)) {
-                matches.push({ file: rel, line: i + 1, text: lines[i].trim().slice(0, 180) });
+              const lineText = lines[i];
+              if (lineText.toLowerCase().includes(lowerQuery)) {
+                const enc = hasIndexedSyms
+                  ? this.index.findEnclosingSymbol(rel, offset)
+                  : undefined;
+                matches.push({
+                  file: rel,
+                  line: i + 1,
+                  symbol: enc?.id,
+                  text: lineText.trim().slice(0, 180),
+                });
                 if (matches.length >= limit) {
                   truncated = true;
                   return;
                 }
               }
+              offset += lineText.length + 1;
             }
           } catch {
             // ignore unreadable files
@@ -560,4 +838,85 @@ function truncateLines(
       `\n${commentPrefix} +${remaining} lines; expand(["${id}"], "types")`,
     truncated: true,
   };
+}
+
+/**
+ * Query-focused intra-symbol folding for giant functions/methods (>90 lines).
+ * Preserves head (signature + setup), tail (final else/return), and ±4-line
+ * windows around lines matching query terms, while folding irrelevant middle
+ * branches so the symbol fits inside the slice budget and remains directly
+ * patchable on all visible lines.
+ */
+function foldLargeSymbolCode(
+  code: string,
+  startLine: number,
+  id: string,
+  queryTerms: string[],
+  commentPrefix: string
+): string {
+  const lines = code.split("\n");
+  const n = lines.length;
+  if (n <= 90) return code;
+
+  const keep = new Uint8Array(n);
+  const headEnd = Math.min(20, n);
+  const tailStart = Math.max(headEnd, n - 18);
+  for (let i = 0; i < headEnd; i++) keep[i] = 1;
+  for (let i = tailStart; i < n; i++) keep[i] = 1;
+
+  if (queryTerms.length > 0) {
+    const scored: Array<{ idx: number; score: number }> = [];
+    for (let i = headEnd; i < tailStart; i++) {
+      const lower = lines[i].toLowerCase();
+      let score = 0;
+      for (const term of queryTerms) {
+        if (lower.includes(term)) score++;
+      }
+      if (score > 0) scored.push({ idx: i, score });
+    }
+    scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+    const chosen: number[] = [];
+    for (const cand of scored) {
+      if (chosen.length >= 4) break;
+      if (chosen.some((c) => Math.abs(c - cand.idx) < 8)) continue;
+      chosen.push(cand.idx);
+      const lo = Math.max(headEnd, cand.idx - 4);
+      const hi = Math.min(tailStart - 1, cand.idx + 4);
+      for (let j = lo; j <= hi; j++) keep[j] = 1;
+    }
+  }
+
+  // Never fold tiny gaps (< 8 lines)
+  let i = 0;
+  while (i < n) {
+    if (keep[i] === 1) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < n && keep[j] === 0) j++;
+    if (j - i < 8) {
+      for (let k = i; k < j; k++) keep[k] = 1;
+    }
+    i = j;
+  }
+
+  const out: string[] = [];
+  i = 0;
+  while (i < n) {
+    if (keep[i] === 1) {
+      out.push(lines[i]);
+      i++;
+    } else {
+      let j = i;
+      while (j < n && keep[j] === 0) j++;
+      const lStart = startLine + i;
+      const lEnd = startLine + j - 1;
+      out.push(
+        `  ${commentPrefix} ... L${lStart}-L${lEnd} folded (${j - i} lines; patch visible lines or expand(["${id}"], "body"))`
+      );
+      i = j;
+    }
+  }
+  return out.join("\n");
 }

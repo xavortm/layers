@@ -157,7 +157,13 @@ export class Editor {
         if (edit.op === "delete") {
           replacement = "";
         } else if (edit.op === "patch") {
-          if (!edit.edits || edit.edits.length === 0) {
+          const patchEdits =
+            edit.edits && edit.edits.length > 0
+              ? edit.edits
+              : edit.target !== undefined && edit.replacement !== undefined
+                ? [{ target: edit.target, replacement: edit.replacement }]
+                : [];
+          if (patchEdits.length === 0) {
             return {
               response: {
                 status: "aborted",
@@ -172,7 +178,7 @@ export class Editor {
             replacement: string;
             target: string;
           }> = [];
-          for (const pe of edit.edits) {
+          for (const pe of patchEdits) {
             if (!pe.target || pe.target.length === 0) {
               return {
                 response: {

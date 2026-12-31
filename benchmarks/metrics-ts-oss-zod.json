@@ -16,15 +16,15 @@
   {
     "repo": "colinhacks/zod (5,477 LOC src/types.ts)",
     "arm": "armC-layers",
-    "id": "0de94981-eb44-4255-8f40-f6854545e64e",
+    "id": "ea6e2071-b03b-4560-b641-8902f535c6e2",
     "tscPass": true,
     "testPass": true,
     "turns": 7,
     "toolCalls": 11,
-    "uncachedInputTokens": 32990,
-    "cacheReadTokens": 118754,
-    "totalInputTokens": 151744,
-    "outputTokens": 4914,
-    "durationSec": 46
+    "uncachedInputTokens": 30151,
+    "cacheReadTokens": 113650,
+    "totalInputTokens": 143801,
+    "outputTokens": 5112,
+    "durationSec": 29
   }
 ]

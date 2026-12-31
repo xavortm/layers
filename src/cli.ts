@@ -3,12 +3,21 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   ensureDaemon,
+  formatCompactApply,
+  formatCompactExpand,
+  formatCompactRefactor,
   formatCompactSlice,
+  formatCompactUndo,
   requestDaemon,
   waitForDaemonGone,
 } from "./client.js";
 import { getDaemonPaths } from "./daemon.js";
-import { SliceResponse } from "./types.js";
+import {
+  ApplyEditsResponse,
+  RefactorResponse,
+  SliceResponse,
+  UndoResponse,
+} from "./types.js";
 
 async function readStdin(): Promise<string> {
   if (process.stdin.isTTY) return "";
@@ -21,7 +30,7 @@ async function readStdin(): Promise<string> {
 
 function parseFlags(args: string[]): Record<string, string | boolean | string[]> {
   const out: Record<string, string | boolean | string[]> = {};
-  const multiKeys = new Set(["seed", "id"]);
+  const multiKeys = new Set(["seed", "id", "ids", "exclude-id"]);
   const boolFlags = new Set(["force", "help", "h", "include-callers", "json-out"]);
 
   for (let i = 0; i < args.length; i++) {
@@ -75,12 +84,17 @@ async function main(): Promise<void> {
   const flags = parseFlags(argv.slice(1));
   const rootDir = path.resolve(String(flags.root ?? process.cwd()));
 
-  if (!cmd || cmd === "--help" || cmd === "-h") {
+  if (!cmd || cmd === "--help" || cmd === "-h" || flags.help || flags.h) {
     console.log(
-      JSON.stringify({
-        usage:
-          "layers <slice|expand|apply|refactor|undo|read-symbol|status|stop> [--root DIR] [--json JSON | stdin]",
-      })
+      [
+        "Usage: layers <command> --root <DIR> [flags | --json JSON | stdin]",
+        "  slice    --query Q [--seed ID]... [--exclude-id ID]... [--budget N] [--include-callers] [--format compact|json]",
+        "  expand   --mode body|outline|types|callers|contract|raw|grep|path [--id ID]... [--file F] [--range START:END] [--query Q] [--glob G] [--from ID --to ID] [--limit N]",
+        "  apply    --json '{\"edits\":[...],\"verify\":\"types|tests|tests_all|none\"}' (or JSON on stdin)",
+        "  refactor --id ID --new-name NAME [--op rename]",
+        "  undo     [--snapshot ID] [--force]",
+        "  status | stop | index-tests",
+      ].join("\n")
     );
     return;
   }
@@ -121,16 +135,18 @@ async function main(): Promise<void> {
         ? JSON.parse(stdinText)
         : undefined;
 
+  const useCompact = (typeof flags.format === "string" ? flags.format : flags["json-out"] ? "json" : "compact") === "compact";
+
   if (cmd === "slice") {
     const body = jsonInput ?? {
       query: typeof flags.query === "string" ? flags.query : undefined,
       seeds: Array.isArray(flags.seed) ? flags.seed : undefined,
+      exclude_ids: Array.isArray(flags["exclude-id"]) ? flags["exclude-id"] : undefined,
       budget: typeof flags.budget === "string" ? Number(flags.budget) : undefined,
       include_callers: flags["include-callers"] === true,
     };
     const res = await requestDaemon(socketPath, "POST", "/slice", body);
-    const format = typeof flags.format === "string" ? flags.format : flags["json-out"] ? "json" : "compact";
-    if (res.status < 400 && format === "compact") {
+    if (res.status < 400 && useCompact) {
       console.log(formatCompactSlice(res.data as SliceResponse));
       return;
     }
@@ -141,19 +157,39 @@ async function main(): Promise<void> {
   if (cmd === "expand") {
     const range =
       typeof flags.range === "string"
-        ? (flags.range.split(":").map(Number) as [number, number])
+        ? (flags.range
+            .replace(/^\[|\]$/g, "")
+            .split(/[:,-]/)
+            .map((x) => Number(x.trim())) as [number, number])
         : undefined;
+    const rawIds: string[] = [];
+    for (const src of [flags.id, flags.ids]) {
+      if (Array.isArray(src)) {
+        for (const item of src) {
+          for (const part of item.split(",")) {
+            if (part.trim()) rawIds.push(part.trim());
+          }
+        }
+      }
+    }
     const body = jsonInput ?? {
       mode: typeof flags.mode === "string" ? flags.mode : "body",
-      ids: Array.isArray(flags.id) ? flags.id : undefined,
+      ids: rawIds.length > 0 ? rawIds : undefined,
       file: typeof flags.file === "string" ? flags.file : undefined,
       range,
       query: typeof flags.query === "string" ? flags.query : undefined,
       glob: typeof flags.glob === "string" ? flags.glob : undefined,
+      from: typeof flags.from === "string" ? flags.from : undefined,
+      to: typeof flags.to === "string" ? flags.to : undefined,
       limit: typeof flags.limit === "string" ? Number(flags.limit) : undefined,
       offset: typeof flags.offset === "string" ? Number(flags.offset) : undefined,
     };
-    outputAndExit(await requestDaemon(socketPath, "POST", "/expand", body));
+    const res = await requestDaemon(socketPath, "POST", "/expand", body);
+    if (res.status < 400 && useCompact) {
+      console.log(formatCompactExpand(String(body.mode ?? "body"), res.data));
+      return;
+    }
+    outputAndExit(res);
     return;
   }
 
@@ -171,7 +207,12 @@ async function main(): Promise<void> {
     if (!jsonInput) {
       throw new Error("layers apply requires JSON payload via --json or stdin");
     }
-    outputAndExit(await requestDaemon(socketPath, "POST", "/apply", jsonInput));
+    const res = await requestDaemon(socketPath, "POST", "/apply", jsonInput);
+    if (res.status < 400 && useCompact) {
+      console.log(formatCompactApply(res.data as ApplyEditsResponse));
+      return;
+    }
+    outputAndExit(res);
     return;
   }
 
@@ -181,7 +222,12 @@ async function main(): Promise<void> {
       id: Array.isArray(flags.id) ? flags.id[0] : String(flags.id ?? ""),
       new_name: String(flags["new-name"] ?? flags.new_name ?? ""),
     };
-    outputAndExit(await requestDaemon(socketPath, "POST", "/refactor", body));
+    const res = await requestDaemon(socketPath, "POST", "/refactor", body);
+    if (res.status < 400 && useCompact) {
+      console.log(formatCompactRefactor(res.data as RefactorResponse));
+      return;
+    }
+    outputAndExit(res);
     return;
   }
 
@@ -190,7 +236,12 @@ async function main(): Promise<void> {
       snapshot_id: typeof flags.snapshot === "string" ? flags.snapshot : undefined,
       force: flags.force === true,
     };
-    outputAndExit(await requestDaemon(socketPath, "POST", "/undo", body));
+    const res = await requestDaemon(socketPath, "POST", "/undo", body);
+    if (res.status < 400 && useCompact) {
+      console.log(formatCompactUndo(res.data as UndoResponse));
+      return;
+    }
+    outputAndExit(res);
     return;
   }
 

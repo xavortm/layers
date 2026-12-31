@@ -1,0 +1,54 @@
+[
+  {
+    "task": "erp-purchaseOrderRef (12k LOC TS, 5 files)",
+    "arm": "armA-raw",
+    "id": "921c27ae-641f-4d58-bf2f-0a69a0607448",
+    "pass": true,
+    "turns": 9,
+    "toolCalls": 19,
+    "uncached": 35765,
+    "cached": 132602,
+    "total": 168367,
+    "out": 5899,
+    "sec": 30
+  },
+  {
+    "task": "erp-purchaseOrderRef (12k LOC TS, 5 files)",
+    "arm": "armC-layers",
+    "id": "4a6cfdf6-2803-45d3-bf6e-cecefad22cbd",
+    "pass": true,
+    "turns": 11,
+    "toolCalls": 21,
+    "uncached": 42303,
+    "cached": 185273,
+    "total": 227576,
+    "out": 7425,
+    "sec": 42
+  },
+  {
+    "task": "fasthttp-HasHeader (5,507L Go, 100+ files)",
+    "arm": "armA-raw",
+    "id": "ba73868c-ea67-48de-b617-6a7f0abfddd9",
+    "pass": true,
+    "turns": 12,
+    "toolCalls": 13,
+    "uncached": 42848,
+    "cached": 158558,
+    "total": 201406,
+    "out": 4130,
+    "sec": 38
+  },
+  {
+    "task": "fasthttp-HasHeader (5,507L Go, 100+ files)",
+    "arm": "armC-layers",
+    "id": "c7f084b3-eeca-4a23-ba15-9212e776370f",
+    "pass": true,
+    "turns": 7,
+    "toolCalls": 7,
+    "uncached": 35162,
+    "cached": 120560,
+    "total": 155722,
+    "out": 4021,
+    "sec": 33
+  }
+]

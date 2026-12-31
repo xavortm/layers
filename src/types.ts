@@ -37,6 +37,7 @@ export interface IndexedSymbol {
 export interface SliceRequest {
   query?: string;
   seeds?: string[];
+  exclude_ids?: string[];
   budget?: number;
   include_callers?: boolean;
   format?: "compact" | "json";
@@ -76,11 +77,20 @@ export interface CoChangedItem {
   related: Array<{ file: string; count: number; confidence: number }>;
 }
 
+export interface SkeletonSliceItem {
+  id: string;
+  kind: SymbolKind;
+  file: string;
+  lines: [number, number];
+  skeleton: string;
+}
+
 export interface SliceResponse {
   budget: number;
   estimated_tokens: number;
   seeds: string[];
   editable: EditableSliceItem[];
+  skeletons?: SkeletonSliceItem[];
   types: TypeSliceItem[];
   callees: ContractSliceItem[];
   tests: EditableSliceItem[];
@@ -90,7 +100,7 @@ export interface SliceResponse {
 
 export interface ExpandRequest {
   ids?: string[];
-  mode: "body" | "contract" | "types" | "callers" | "raw" | "grep" | "path";
+  mode: "body" | "contract" | "types" | "callers" | "raw" | "grep" | "path" | "outline";
   file?: string;
   range?: [number, number];
   query?: string;
@@ -108,7 +118,9 @@ export type EditOp =
       op: "patch";
       id: string;
       sha: string;
-      edits: Array<{ target: string; replacement: string }>;
+      edits?: Array<{ target: string; replacement: string }>;
+      target?: string;
+      replacement?: string;
     }
   | { op: "import"; file: string; statement: string }
   | {
