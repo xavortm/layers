@@ -29,15 +29,18 @@ Side-by-side isolated runs comparing **Raw 2D files** (`read_file` / `edit_file`
 | **Uncached Input Tokens** | 105,083 | **81,650** | **-22.3%** *(up to -33.8%)* |
 | **Total Input Tokens** | 438,782 | **314,943** | **-28.2%** *(up to -40.1%)* |
 
-### Single 4,147-Line Go File (`billing_engine.go` — 1 task, cold session)
+### Real OSS Go File ([`tidwall/gjson`](https://github.com/tidwall/gjson) — 3,846-line `gjson.go` + 3,012-line `gjson_test.go`)
 
-| Metric (1 task) | Raw 2D | `layers` MCP | Delta |
+Task: explain how `@modifiers` are registered/parsed/executed, implement `@count`, and add unit tests (cold session):
+
+| Metric | Raw 2D | `layers` MCP | Delta |
 |---|---:|---:|---:|
-| **Tool Calls** | 9 | **8** *(5 excl. schema load)* | **-11.1%** |
-| **Wall Time** | 38s | **35s** | **-7.9%** |
-| **Total Input Tokens** | **92,560** | 95,073 *(incl. 1-time MCP schema load)* | +2.7% |
+| **Turns** | 9 | **8** *(7 warm)* | **-11.1%** |
+| **Uncached Input Tokens** | 36,451 | **33,899** | **-7.0%** |
+| **Total Input Tokens** | 172,024 | **171,834** | **-0.1%** *(cold incl. schema load)* |
+| **Wall Time** | **54s** | 55s | +1.9% |
 
-*Details in [benchmarks/REPORT.md](benchmarks/REPORT.md), [benchmarks/metrics-go.json](benchmarks/metrics-go.json), and [benchmarks/metrics-go-4k.json](benchmarks/metrics-go-4k.json).*
+*Details in [benchmarks/REPORT.md](benchmarks/REPORT.md), [benchmarks/metrics-go.json](benchmarks/metrics-go.json), and [benchmarks/metrics-go-oss-gjson.json](benchmarks/metrics-go-oss-gjson.json).*
 
 ---
 

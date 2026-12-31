@@ -1,0 +1,28 @@
+[
+  {
+    "repo": "tidwall/gjson (3,846 LOC gjson.go)",
+    "arm": "armA-raw",
+    "id": "facae0b8-7460-472b-8229-19cf7427af87",
+    "testPass": true,
+    "turns": 9,
+    "toolCalls": 14,
+    "uncachedInputTokens": 36451,
+    "cacheReadTokens": 135573,
+    "totalInputTokens": 172024,
+    "outputTokens": 4298,
+    "durationSec": 54
+  },
+  {
+    "repo": "tidwall/gjson (3,846 LOC gjson.go)",
+    "arm": "armC-layers",
+    "id": "aa7edb70-0738-4fb6-96c0-8cfa58bce922",
+    "testPass": true,
+    "turns": 8,
+    "toolCalls": 15,
+    "uncachedInputTokens": 33899,
+    "cacheReadTokens": 137935,
+    "totalInputTokens": 171834,
+    "outputTokens": 4631,
+    "durationSec": 55
+  }
+]
