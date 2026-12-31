@@ -1,0 +1,30 @@
+[
+  {
+    "repo": "colinhacks/zod (5,477 LOC src/types.ts)",
+    "arm": "armA-raw",
+    "id": "40138940-9985-4167-88be-6e81b29ef6a9",
+    "tscPass": true,
+    "testPass": true,
+    "turns": 7,
+    "toolCalls": 10,
+    "uncachedInputTokens": 35679,
+    "cacheReadTokens": 128764,
+    "totalInputTokens": 164443,
+    "outputTokens": 3576,
+    "durationSec": 34
+  },
+  {
+    "repo": "colinhacks/zod (5,477 LOC src/types.ts)",
+    "arm": "armC-layers",
+    "id": "0de94981-eb44-4255-8f40-f6854545e64e",
+    "tscPass": true,
+    "testPass": true,
+    "turns": 7,
+    "toolCalls": 11,
+    "uncachedInputTokens": 32990,
+    "cacheReadTokens": 118754,
+    "totalInputTokens": 151744,
+    "outputTokens": 4914,
+    "durationSec": 46
+  }
+]

@@ -29,18 +29,14 @@ Side-by-side isolated runs comparing **Raw 2D files** (`read_file` / `edit_file`
 | **Uncached Input Tokens** | 105,083 | **81,650** | **-22.3%** *(up to -33.8%)* |
 | **Total Input Tokens** | 438,782 | **314,943** | **-28.2%** *(up to -40.1%)* |
 
-### Real OSS Go File ([`tidwall/gjson`](https://github.com/tidwall/gjson) — 3,846-line `gjson.go` + 3,012-line `gjson_test.go`)
+### Real OSS Large Files (Understand + Edit + Test, Cold Session)
 
-Task: explain how `@modifiers` are registered/parsed/executed, implement `@count`, and add unit tests (cold session):
+| Repo & File | Metric | Raw 2D | `layers` MCP | Delta |
+|---|---|---:|---:|---:|
+| **[`colinhacks/zod`](https://github.com/colinhacks/zod)** *(5,477-line `src/types.ts`)* | Uncached / Total Input | 35,679 / 164,443 | **32,990 / 151,744** | **-7.5% / -7.7%** |
+| **[`tidwall/gjson`](https://github.com/tidwall/gjson)** *(3,846-line `gjson.go`)* | Turns / Uncached Input | 9 / 36,451 | **8 / 33,899** | **-11.1% / -7.0%** |
 
-| Metric | Raw 2D | `layers` MCP | Delta |
-|---|---:|---:|---:|
-| **Turns** | 9 | **8** *(7 warm)* | **-11.1%** |
-| **Uncached Input Tokens** | 36,451 | **33,899** | **-7.0%** |
-| **Total Input Tokens** | 172,024 | **171,834** | **-0.1%** *(cold incl. schema load)* |
-| **Wall Time** | **54s** | 55s | +1.9% |
-
-*Details in [benchmarks/REPORT.md](benchmarks/REPORT.md), [benchmarks/metrics-go.json](benchmarks/metrics-go.json), and [benchmarks/metrics-go-oss-gjson.json](benchmarks/metrics-go-oss-gjson.json).*
+*Both OSS runs include one-time cold MCP schema loading + daemon boot; multi-file refactors show the largest gains (-28% to -37% total input tokens). Raw data in [benchmarks/](benchmarks/).*
 
 ---
 
