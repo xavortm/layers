@@ -47,10 +47,10 @@ def draw_chart_1_token_savings() -> None:
     ax.axis("off")
 
     # Header
-    ax.text(3.5, 93.5, "Input Token Savings vs. Raw 2D Files", fontsize=21, fontweight="bold", color=BLACK, va="top")
+    ax.text(3.5, 93.5, "Input Token Savings vs. Standard Tools (No MCP)", fontsize=21, fontweight="bold", color=BLACK, va="top")
     ax.text(
         3.5, 88.0,
-        "Isolated side-by-side runs (Gemini Hydrogen Medium, 100% pass rate). Negative = tokens saved.",
+        "Isolated side-by-side runs (Gemini Hydrogen Medium, 100% pass rate). Negative = tokens saved vs. no MCP.",
         fontsize=10.2, color=GRAY_MID, va="top",
     )
 
@@ -59,7 +59,7 @@ def draw_chart_1_token_savings() -> None:
     ax.text(3.5, hdr_y, "BENCHMARK", fontsize=8.0, fontweight="bold", color=GRAY_MID, va="center")
     ax.text(28.0, hdr_y, "FILE SIZE", fontsize=8.0, fontweight="bold", color=GRAY_MID, va="center")
     ax.text(40.5, hdr_y, "REPO SIZE", fontsize=8.0, fontweight="bold", color=GRAY_MID, va="center")
-    ax.text(76.5, hdr_y, "INPUT TOKEN DELTA VS. RAW 2D", fontsize=8.0, fontweight="bold", color=GRAY_MID, ha="center", va="center")
+    ax.text(76.5, hdr_y, "INPUT TOKEN DELTA VS. NO MCP", fontsize=8.0, fontweight="bold", color=GRAY_MID, ha="center", va="center")
     ax.plot([3.5, 96.5], [77.8, 77.8], color=BLACK, linewidth=1.0, zorder=3)
 
     # Bar coordinate mapping: [-52%, +66%] -> x in [58.5, 95.0]
@@ -125,7 +125,7 @@ def draw_chart_1_token_savings() -> None:
 
     # Section divider
     ax.plot([3.5, 96.5], [29.8, 29.8], color=BLACK, linestyle="--", linewidth=0.8, zorder=2.5)
-    ax.text(3.5, 27.0, "SMALL FILES & KNOWN PATHS VIA CLI  (Raw 2D wins — skip layers)", fontsize=7.8, fontweight="bold", color=BLACK, va="center")
+    ax.text(3.5, 27.0, "SMALL FILES & KNOWN PATHS VIA CLI  (No MCP wins — skip layers)", fontsize=7.8, fontweight="bold", color=BLACK, va="center")
 
     loss_ys = [21.8, 14.8]
     for i, (y, r) in enumerate(zip(loss_ys, rows_loss)):
@@ -135,7 +135,7 @@ def draw_chart_1_token_savings() -> None:
 
     ax.text(
         3.5, 4.2,
-        "*Small TS repos (ledger-api + task-engine) shows uncached input delta.  Blue = layers saves tokens, Black = Raw 2D wins.  Data: benchmarks/*.json",
+        "*Small TS repos (ledger-api + task-engine) shows uncached input delta.  Blue = layers saves tokens, Black = No MCP wins.  Data: benchmarks/*.json",
         fontsize=8.2, color=GRAY_MID, va="center",
     )
 
@@ -155,7 +155,7 @@ def draw_chart_2_multimetric() -> None:
     ax.text(3.5, 93.5, "Multi-Metric Breakdown on Flagship Large Codebases", fontsize=21, fontweight="bold", color=BLACK, va="top")
     ax.text(
         3.5, 87.2,
-        "Percent change vs. Raw 2D across tokens, tool calls, turns, and wall-clock time. Negative (blue) = improvement.",
+        "Percent change vs. standard tools (no MCP) across tokens, tool calls, turns, and wall-clock time. Negative (blue) = improvement.",
         fontsize=10.2, color=GRAY_MID, va="top",
     )
 
@@ -252,7 +252,7 @@ def draw_chart_2_multimetric() -> None:
 
     ax.text(
         3.5, 2.8,
-        "Model: Gemini Hydrogen (Medium)  ·  100% pass rate (typecheck + tests)  ·  Blue = layers improves, Black = Raw 2D wins",
+        "Model: Gemini Hydrogen (Medium)  ·  100% pass rate (typecheck + tests)  ·  Blue = layers improves, Black = No MCP wins",
         fontsize=8.1, color=GRAY_MID, va="center",
     )
 

@@ -18,15 +18,15 @@ Instead of feeding LLMs entire 1,000+ line files, `layers` keeps a resident AST 
 
 ## Benchmarks
 
-![Input Token Savings vs. Raw 2D Files](benchmarks/chart-token-savings.png)
+![Input Token Savings vs. Standard (No MCP)](benchmarks/chart-token-savings.png)
 
 ![Multi-Metric Breakdown on Flagship Large Codebases](benchmarks/chart-multimetric.png)
 
-All runs are isolated side-by-side comparisons on `Gemini Hydrogen (Medium)` with **100% pass rate** (typecheck + tests). We keep **both wins and losses** so you can see where `layers` helps and where Raw 2D is still better. Raw JSON data lives in [benchmarks/](benchmarks/) (reproduce chart: `uv run --with matplotlib --with numpy benchmarks/generate_chart.py`).
+All runs are isolated side-by-side comparisons on `Gemini Hydrogen (Medium)` with **100% pass rate** (typecheck + tests). We keep **both wins and losses** so you can see where `layers` helps and where standard tools (no MCP) are still better. Raw JSON data lives in [benchmarks/](benchmarks/) (reproduce chart: `uv run --with matplotlib --with numpy benchmarks/generate_chart.py`).
 
 ### 1. Multi-File Large Repos (1,000–1,900 LOC/file)
 
-| Suite | Tasks | Metric | Raw 2D | `layers` | Delta |
+| Suite | Tasks | Metric | No MCP (Standard) | `layers` | Delta |
 |---|---|---|---:|---:|---:|
 | **`enterprise-erp`** *(12,093 LOC TS, 26 files)* | 3 multi-file tasks | Turns / Tool Calls | 21 / 38 | **18 / 16** | **-14.3% / -57.9%** |
 | | | Uncached / Total Input | 99,649 / 419,571 | **71,518 / 264,420** | **-28.2% / -37.0%** *(up to -53%)* |
@@ -37,13 +37,13 @@ All runs are isolated side-by-side comparisons on `Gemini Hydrogen (Medium)` wit
 
 | Repo & Task | Mode | Turns | Tools | Uncached Input | Total Input | Time | Winner |
 |---|---|---:|---:|---:|---:|---:|---|
-| **[`valyala/fasthttp`](https://github.com/valyala/fasthttp)** *(5,507L `header.go`, 100+ files — `Peek` + `HasHeader`)* | Raw 2D vs `layers` CLI | 12 → **7** (-41.7%) | 13 → **7** (-46.2%) | 42,848 → **35,162** (-17.9%) | 201,406 → **155,722** (-22.7%) | 38s → **33s** (-13.2%) | **`layers`** *(all 6 metrics)* |
-| **[`colinhacks/zod`](https://github.com/colinhacks/zod)** *(5,477L `src/types.ts` — `ZodString.noWhitespace`)* | Raw 2D vs `layers` MCP | 7 → 7 (0%) | 10 → 11 (+10%) | 35,679 → **30,151** (-15.5%) | 164,443 → **143,801** (-12.6%) | 34s → **29s** (-14.7%) | **`layers`** *(tokens & speed)* |
-| **[`tidwall/gjson`](https://github.com/tidwall/gjson)** *(3,846L `gjson.go` — `@count` modifier)* | Raw 2D vs `layers` MCP | 9 → **8** (-11.1%) | 14 → 15 (+7%) | 36,451 → **33,899** (-7.0%) | 172,024 → **171,834** (-0.1%) | 54s → 55s (+2%) | **`layers`** *(slight edge)* |
+| **[`valyala/fasthttp`](https://github.com/valyala/fasthttp)** *(5,507L `header.go`, 100+ files — `Peek` + `HasHeader`)* | No MCP vs `layers` CLI | 12 → **7** (-41.7%) | 13 → **7** (-46.2%) | 42,848 → **35,162** (-17.9%) | 201,406 → **155,722** (-22.7%) | 38s → **33s** (-13.2%) | **`layers`** *(all 6 metrics)* |
+| **[`colinhacks/zod`](https://github.com/colinhacks/zod)** *(5,477L `src/types.ts` — `ZodString.noWhitespace`)* | No MCP vs `layers` MCP | 7 → 7 (0%) | 10 → 11 (+10%) | 35,679 → **30,151** (-15.5%) | 164,443 → **143,801** (-12.6%) | 34s → **29s** (-14.7%) | **`layers`** *(tokens & speed)* |
+| **[`tidwall/gjson`](https://github.com/tidwall/gjson)** *(3,846L `gjson.go` — `@count` modifier)* | No MCP vs `layers` MCP | 9 → **8** (-11.1%) | 14 → 15 (+7%) | 36,451 → **33,899** (-7.0%) | 172,024 → **171,834** (-0.1%) | 54s → 55s (+2%) | **`layers`** *(slight edge)* |
 
-### 3. Where Raw 2D Won (Honest Losses)
+### 3. Where Standard Tools (No MCP) Won (Honest Losses)
 
-| Repo & Task | Why Raw 2D Won | Raw 2D | `layers` | Delta |
+| Repo & Task | Why No MCP Won | No MCP (Standard) | `layers` | Delta |
 |---|---|---:|---:|---:|
 | **Small files (~150 LOC/file)** *(`ledger-api` + `task-engine`, 4 tasks)* | Reading small files in parallel is cheaper than slice/tool round-trips | 27 turns / 100k uncached / 76s | 43 turns / 149k uncached / 129s | +59% turns / +49% uncached |
 | **`enterprise-erp` `purchaseOrderRef`** *(5 files, exact paths named in prompt, CLI)* | Prompt already named every file; parallel `read_file` + `edit_file` beat sequential shell CLI | 9 turns / 35.8k uncached / 30s | 11 turns / 42.3k uncached / 42s | +22% turns / +18% uncached |
