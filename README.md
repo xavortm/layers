@@ -18,7 +18,11 @@ Instead of feeding LLMs entire 1,000+ line files, `layers` keeps a resident AST 
 
 ## Benchmarks
 
-All runs are isolated side-by-side comparisons on `Gemini Hydrogen (Medium)` with **100% pass rate** (typecheck + tests). We keep **both wins and losses** so you can see where `layers` helps and where Raw 2D is still better. Raw JSON data lives in [benchmarks/](benchmarks/).
+![Input Token Savings vs. Raw 2D Files](benchmarks/chart-token-savings.png)
+
+![Multi-Metric Breakdown on Flagship Large Codebases](benchmarks/chart-multimetric.png)
+
+All runs are isolated side-by-side comparisons on `Gemini Hydrogen (Medium)` with **100% pass rate** (typecheck + tests). We keep **both wins and losses** so you can see where `layers` helps and where Raw 2D is still better. Raw JSON data lives in [benchmarks/](benchmarks/) (reproduce chart: `uv run --with matplotlib --with numpy benchmarks/generate_chart.py`).
 
 ### 1. Multi-File Large Repos (1,000–1,900 LOC/file)
 
