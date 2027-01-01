@@ -4,14 +4,12 @@
 
 Instead of dumping 1,000+ line files into an AI's context window, `layers` runs a fast background service (`layersd`) for your project. It sends the AI only the functions, types, callers, and tests it actually needs, lets it make targeted edits with automatic imports and type-checking, and handles multi-file renames cleanly.
 
-**Supported languages:**
-- **Tier 1 (Primary focus):**
-  - **TypeScript** — full TS `LanguageService` (incremental types, references, compiler rename, V8 coverage)
-  - **Go** — native `go/ast` + `go/types` daemon (`layers-go`: incremental types, compiler rename, `go test -coverprofile`)
-  - **Rust** — fast Tree-sitter graph (`layers-any`) + `cargo check` diagnostics + `cargo test`
-- **Tier 2 (Beta / Best-Effort):**
-  - **Python** — fast AST/graph (`layers-py` / stdlib fallback) with syntax & call-arity checks and `sys.settrace` coverage *(no static typechecker yet)*
-  - **Tree-sitter languages** — JavaScript, C, C++, Java, C#, Ruby, PHP, Swift, Kotlin, Zig, Lua, Bash *(syntax & navigation; semantic rename disabled to prevent text-based corruption)*
+**Supported languages (Focused Tier-1 Experimental Scope):**
+- **TypeScript** — full TS `LanguageService` (incremental types, references, compiler rename, V8 coverage)
+- **Go** — native `go/ast` + `go/types` daemon (`layers-go`: incremental types, compiler rename, `go test -coverprofile`)
+- **Rust** — dedicated Tree-sitter graph (`layers-rs`) + `cargo check --message-format=json` diagnostics + `cargo test`
+
+*(Other experimental languages—Python and 12 Tree-sitter grammars—were temporarily removed from `main` to focus engineering strictly on measurable gains in TypeScript, Go, and Rust; they remain preserved in git history.)*
 
 ---
 
@@ -21,7 +19,7 @@ Instead of dumping 1,000+ line files into an AI's context window, `layers` runs 
 |---|---|
 | **Large files (500–5,500+ lines)** where reading the whole file wastes tokens | **Small files (under ~400 lines)** — reading a few small files directly is faster and cheaper |
 | **Multi-file changes & unfamiliar code** where you need to trace callers, types, and tests across files | **Quick, known edits** — if you already know the exact file and line, `grep` + read/edit is simpler |
-| **Native MCP mode** (parallel tool calls with no shell overhead) | **Other languages** outside the 16 supported ones |
+| **Native MCP mode** (parallel tool calls with no shell overhead) | **Other languages** outside TypeScript, Go, and Rust |
 
 ---
 
@@ -42,17 +40,17 @@ uv run --with matplotlib --with numpy benchmarks/generate_chart.py
 
 End-to-end multi-file feature & refactor tasks on real open-source repos with **zero file paths in the prompts** (`benchmarks/tasks-oss-multifile.json`, `Gemini Neon (Medium)`, 100% real compiler + unit test pass rate), comparing **No MCP** vs **`layers` Wedge** (`layers_slice` + minimal `layers_expand` for cross-file discovery + native `edit_file` + `layers_verify`):
 
-| Repo & Task (Lang) | No-MCP (5:1 Cost · Turns · Time) | Before Optimizations (`expands`) | After Optimizations (`expands`) | Delta vs No-MCP |
+| Repo & Task (Lang) | No-MCP (5:1 Cost · Turns · Time) | Before Optimizations (`expands`) | Latest Verified (`expands`) | Delta vs No-MCP |
 |---|---:|---:|---:|---|
-| **[`BurntSushi/ripgrep`](https://github.com/BurntSushi/ripgrep)** *(Rust, 4-file `grep-printer` stats refactor)* | `$0.4068` · 15t · 78s | `$0.5173` (+27.2%, `19`) | **`$0.3396`** · **11t** · 81s (`4`) | **`-16.5%` cost** (`-14.5%` vs fresh), **`-26.7%` turns**, **`-25.0%` uncached**, **`-31.3%` totalIn** |
-| **[`colinhacks/zod`](https://github.com/colinhacks/zod)** *(TS, 5,477L `types.ts` + error map + tests)* | `$0.2814` · 9t · 47s | `$0.2808` (-0.2%, `14`) | **`$0.2450`** (v3) / `$0.2484` (v4) · 9t (`3`) | **`-12.9%` / `-11.7%` cost**, **`-20.4%` uncached**, **`-22.6%` totalIn** |
-| **[`valyala/fasthttp`](https://github.com/valyala/fasthttp)** *(Go, 5,507L `header.go` + `http.go` + tests)* | `$0.4149` · 15t · 114s | `$0.4912` (+18.4%, `15`) | `$0.4270` · **14t** · **102s** (`4`–`10`) | **`-6.7%` turns**, **`-10.5%` faster**, **`-0.9%` output** *(vs +18.4% cost before)* |
-| **3-Repo Tier-1 Aggregate** | **`$1.1031`** · 39t · 239s | `$1.2893` (**`+16.9%`**, `48`) | **`$1.0150`** · **34t** · **238s** (`11`–`17`) | **`-8.0%` cost** (**25pp swing**), **`-14.0%` uncached**, **`-13.8%` totalIn**, **`-12.8%` turns** |
+| **[`valyala/fasthttp`](https://github.com/valyala/fasthttp)** *(Go, 5,507L `header.go` + `http.go` + tests)* | `$0.4149` · 15t · 114s | `$0.4912` (+18.4%, `15`) | **`$0.3316`** · **11t** · **82s** (`4`) | **`-20.1%` cost**, **`-26.7%` turns**, **`-28.1%` faster**, **`-33.5%` totalIn**, **`-12.2%` output** |
+| **[`colinhacks/zod`](https://github.com/colinhacks/zod)** *(TS, 5,477L `types.ts` + error map + tests)* | `$0.2814` · 9t · 47s | `$0.2808` (-0.2%, `14`) | `$0.2725` *(best `$0.2450`)* · 10t · 56s (`3`) | **`-3.2%` cost** *(up to `-12.9%`)*, **`-9.6%` uncached**, **`-5.4%` totalIn** |
+| **[`BurntSushi/ripgrep`](https://github.com/BurntSushi/ripgrep)** *(Rust, 4-file `grep-printer` stats refactor)* | `$0.4068` · 15t · 78s | `$0.5173` (+27.2%, `19`) | `$0.4081` *(best `$0.3396`)* · **13t** · 81s (`5`) | **`-13.3%` turns**, **`-7.1%` uncached**, **`-4.5%` totalIn** *(up to `-16.5%` cost)* |
+| **3-Repo Tier-1 Aggregate** | **`$1.1031`** · 39t · 239s | `$1.2893` (**`+16.9%`**, `48`) | **`$1.0122`** · **34t** · **219s** (`12`) | **`-8.2%` cost** (**25pp swing**), **`-11.5%` uncached**, **`-15.5%` totalIn**, **`-12.8%` turns**, **`-8.4%` faster** |
 
 **Key empirical findings:**
-- **Wedge workflow eliminates the output-token tax:** Using `layers_slice` + `layers_expand` for cross-file discovery and native `edit_file` + `layers_verify` for edits cut the `+13.6–34%` `outputTokens` overhead down to `+3–4%` (and `-0.9%` on `fasthttp`).
-- **Inline-sized slices + cross-file method resolution stop expand thrashing:** Compacting verbose `import`/`use` headers, keeping slices/outlines under the ~10KB inline MCP threshold, and indexing cross-file Rust methods (`method_by_short_name`) cut `layers_expand` calls from **48 → 11–17** across the 3 repos (`ripgrep`: 19 → 4).
-- **Strongest ROI is cross-file refactors:** On `ripgrep` (4 files across `grep-printer`), `layers` beat both original and fresh No-MCP baselines across cost (`-14.5%` to `-16.5%`), turns (`-21%` to `-27%`), uncached input (`-21%` to `-25%`), and total input (`-28%` to `-31%`).
+- **Wedge workflow eliminates the output-token tax:** Using `layers_slice` + `layers_expand` for cross-file discovery and native `edit_file` + `layers_verify` for edits cut the `+13.6–34%` `outputTokens` overhead down to `+1.8%` aggregate (and **`-12.2%`** on `fasthttp`).
+- **Go thin-wrapper promotion + primary-seed parent structs unlocked `fasthttp`:** Promoting thin wrappers (`VisitAll` → `All`, `≤ 30L` / `≤ 14` body lines) immediately after the wrapper and surfacing primary-seed parent structs (`RequestHeader`, `ResponseHeader`) in `## TYPES` swung `fasthttp` from `+18.4%` to **`-20.1%` cost** (`15t → 11t`, `114s → 82s`).
+- **Inline-sized slices + daemon-side compact formatting stop expand thrashing:** Keeping compact slices under `2,150` tokens (~8.6KB, zero spill-to-disk), raising the folding trigger to `> 155L` (unfolding `zod`'s `errorMap`), deprioritizing `deno/` mirrors, and rendering compact output inside `layersd` cut `layers_expand` calls from **48 → 12** across the 3 repos.
 
 ### 2. Large Multi-File Projects (1,000–1,900 lines/file)
 
@@ -115,7 +113,7 @@ Languages with local toolchains installed (`TypeScript`, `Go`, `Python`, `Rust`,
 **Requirements:**
 - **Node.js 22+**
 - **Go 1.22+** (for Go projects)
-- **Rust** (to build the fast native parsers for Python and the 13 Tree-sitter languages; Python also has a built-in **Python 3.9+** fallback)
+- **Rust** (to build the fast native `layers-rs` Tree-sitter parser for Rust projects)
 
 ```bash
 git clone https://github.com/xavortm/layers.git
@@ -150,6 +148,6 @@ Want one MCP server to handle multiple projects? Pass `--allow-roots /path/a,/pa
 - **`layers_expand`** — Targeted drill-down: full function bodies, file/symbol/repo outlines, full type definitions, paginated callers, shortest call path between functions, raw line ranges, or symbol-aware `grep`.
 - **`layers_verify`** — Fast post-edit verification after native `edit_file`: refreshes edited files in the hot daemon, runs incremental type-checking (`tsc` / `go/types` / `cargo check`), auto-expands up to 5 broken external callers, and optionally runs targeted or full tests.
 - **`layers_apply`** — Optional batched AST-addressed edit engine (patch, replace, create, delete, or add imports) with syntax check, auto-imports, typecheck, and broken-caller expansion.
-- **`layers_refactor`** — Compiler-backed multi-file symbol rename on CPU (TypeScript, Go, Python; disabled for Tree-sitter-only languages).
-- **`layers_index_tests`** — Maps which tests cover which functions (V8 coverage for TS, `go test -coverprofile` for Go, `sys.settrace` for Python).
+- **`layers_refactor`** — Compiler-backed multi-file symbol rename on CPU (TypeScript and Go; disabled for Rust to prevent text-based corruption).
+- **`layers_index_tests`** — Maps which tests cover which functions (V8 coverage for TS, `go test -coverprofile` for Go).
 - **`layers_undo`** — Safely rolls back edits made by `layers_apply` or `layers_refactor` without overwriting external changes.

@@ -3,6 +3,14 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  formatCompactApply,
+  formatCompactExpand,
+  formatCompactRefactor,
+  formatCompactSlice,
+  formatCompactUndo,
+  formatCompactVerify,
+} from "./client.js";
 import { Editor } from "./editor.js";
 import { GitCouplingIndex } from "./git-coupling.js";
 import { SymbolIndex } from "./indexer.js";
@@ -293,18 +301,30 @@ export class LayersDaemon {
         }
       }
 
+      const wantCompact =
+        !!payload &&
+        typeof payload === "object" &&
+        (payload as Record<string, unknown>).include_compact === true;
+
       if (req.method === "POST" && url === "/slice") {
         const result = await this.mutex.run(async () =>
           this.slicer.buildSlice(payload as SliceRequest)
         );
-        return sendJson(200, result);
+        return sendJson(
+          200,
+          wantCompact ? { ...result, compact: formatCompactSlice(result) } : result
+        );
       }
 
       if (req.method === "POST" && url === "/expand") {
-        const result = await this.mutex.run(async () =>
-          this.slicer.expand(payload as ExpandRequest)
+        const expandReq = payload as ExpandRequest;
+        const result = await this.mutex.run(async () => this.slicer.expand(expandReq));
+        return sendJson(
+          200,
+          wantCompact && result && typeof result === "object"
+            ? { ...(result as Record<string, unknown>), compact: formatCompactExpand(String(expandReq.mode ?? ""), result) }
+            : result
         );
-        return sendJson(200, result);
       }
 
       if (req.method === "POST" && url === "/apply") {
@@ -314,7 +334,10 @@ export class LayersDaemon {
         const finalResult = pendingTests
           ? await this.editor.finalizeTests(response, pendingTests)
           : response;
-        return sendJson(200, finalResult);
+        return sendJson(
+          200,
+          wantCompact ? { ...finalResult, compact: formatCompactApply(finalResult) } : finalResult
+        );
       }
 
       if (req.method === "POST" && url === "/verify") {
@@ -324,21 +347,30 @@ export class LayersDaemon {
         const finalResult = pendingTests
           ? await this.editor.finalizeVerifyTests(response, pendingTests)
           : response;
-        return sendJson(200, finalResult);
+        return sendJson(
+          200,
+          wantCompact ? { ...finalResult, compact: formatCompactVerify(finalResult) } : finalResult
+        );
       }
 
       if (req.method === "POST" && url === "/refactor") {
         const result = await this.mutex.run(async () =>
           this.editor.refactor(payload as RefactorRequest)
         );
-        return sendJson(200, result);
+        return sendJson(
+          200,
+          wantCompact ? { ...result, compact: formatCompactRefactor(result) } : result
+        );
       }
 
       if (req.method === "POST" && url === "/undo") {
         const result = await this.mutex.run(async () =>
           this.editor.undo(payload as UndoRequest)
         );
-        return sendJson(200, result);
+        return sendJson(
+          200,
+          wantCompact ? { ...result, compact: formatCompactUndo(result) } : result
+        );
       }
 
       if (req.method === "POST" && url === "/index-tests") {

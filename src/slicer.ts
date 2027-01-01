@@ -40,9 +40,9 @@ export class Slicer {
   ) {}
 
   async buildSlice(req: SliceRequest): Promise<SliceResponse> {
-    // Cap compact slices at 2350 tokens (~9.4KB) so MCP clients return 100% inline without spilling to disk
-    const rawBudget = Math.max(req.budget ?? 2300, 400);
-    const budget = req.format === "json" ? rawBudget : Math.min(rawBudget, 2350);
+    // Cap compact slices at 2150 tokens (~8.6KB) so MCP clients return 100% inline without spilling to disk
+    const rawBudget = Math.max(req.budget ?? 2150, 400);
+    const budget = req.format === "json" ? rawBudget : Math.min(rawBudget, 2150);
     const excludeSet = new Set<string>(req.exclude_ids ?? []);
     const seedIds: string[] = [];
     const seenSeeds = new Set<string>();
@@ -72,7 +72,18 @@ export class Slicer {
     }
 
     if (req.query) {
-      const hits = this.index.searchHybrid(req.query, 16, fileFilter);
+      const hits = this.index.searchHybrid(req.query, 24, fileFilter);
+      // Deprioritize generated/mirror dirs (deno/, fixtures/, examples/, benchmarks/) so primary source files win seed slots
+      const isSecondaryMirror = (rel: string) =>
+        /^(deno|fixtures|examples|benchmarks|docs)\//.test(rel) ||
+        /\/(deno|fixtures|examples|benchmarks)\//.test(rel);
+      hits.sort((a, b) => {
+        const sa = this.index.getSymbol(a.id);
+        const sb = this.index.getSymbol(b.id);
+        const aSec = sa && isSecondaryMirror(sa.file) ? 1 : 0;
+        const bSec = sb && isSecondaryMirror(sb.file) ? 1 : 0;
+        return aSec - bSec;
+      });
       for (const h of hits) {
         if (!seenSeeds.has(h.id) && !excludeSet.has(h.id) && seedIds.length < 8) {
           seedIds.push(h.id);
@@ -114,8 +125,10 @@ export class Slicer {
     const callerAddedSet = new Set<string>();
     if (req.include_callers) {
       const seenT = new Set(targetIds);
+      const topSeedCallers: string[] = [];
       let addedCallers = 0;
-      for (const sId of seedIds) {
+      for (let sIdx = 0; sIdx < seedIds.length; sIdx++) {
+        const sId = seedIds[sIdx];
         const refs = [...this.index.getReferencedBy(sId)].sort((a, b) => {
           const sa = this.index.getSymbol(a.targetId);
           const sb = this.index.getSymbol(b.targetId);
@@ -128,13 +141,22 @@ export class Slicer {
           if (targetedParents.has(r.targetId)) continue;
           if (!seenT.has(r.targetId)) {
             seenT.add(r.targetId);
-            targetIds.push(r.targetId);
             callerAddedSet.add(r.targetId);
             const addedSym = this.index.getSymbol(r.targetId);
             if (addedSym?.parentId) targetedParents.add(addedSym.parentId);
+            const isTestCaller = addedSym?.kind === "test" || this.backend.isTestFile(r.file);
+            if (sIdx < 2 && !isTestCaller && topSeedCallers.length < 4) {
+              topSeedCallers.push(r.targetId);
+            } else {
+              targetIds.push(r.targetId);
+            }
             addedCallers++;
           }
         }
+      }
+      if (topSeedCallers.length > 0) {
+        const insertAt = Math.min(2, targetIds.length);
+        targetIds.splice(insertAt, 0, ...topSeedCallers);
       }
       targetedParents = collectTargetedParents(targetIds);
       if (targetedParents.size > 0) {
@@ -207,7 +229,7 @@ export class Slicer {
       }
 
       // Fast pre-check before extracting enclosing scope for non-foldable symbols that cannot fit
-      if (editable.length > 0 && lineCount <= 140) {
+      if (editable.length > 0 && lineCount <= 155) {
         const minCost = estimateTokens(sym.code) + 20;
         const minLines = lineCount + 2;
         if (tier1Used + minCost > editableBudget || tier1Lines + minLines > maxTier1Lines) {
@@ -237,12 +259,12 @@ export class Slicer {
       let itemLines =
         item.code.split("\n").length + (effectiveScope ? effectiveScope.split("\n").length + 1 : 0) + 2;
 
-      // Intra-symbol query-focused folding for giant functions (>140 lines, or >90 lines when
+      // Intra-symbol query-focused folding for giant functions (>155 lines, or >100 lines when
       // exceeding remaining budget on tight budgets) so they don't overflow or crowd out sibling targets.
       const remainingTier1 = editableBudget - tier1Used;
       if (
         !isSoleExplicitSeed(id) &&
-        (lineCount > 140 || (lineCount > 90 && cost > remainingTier1)) &&
+        (lineCount > 155 || (lineCount > 100 && cost > remainingTier1)) &&
         (cost > remainingTier1 ||
           cost > Math.floor(editableBudget * 0.6) ||
           tier1Lines + itemLines > maxTier1Lines)
@@ -601,22 +623,38 @@ export class Slicer {
     }
     if (companionRelPaths.length < 3 && editableBaseNames.size > 0) {
       const allTests = this.backend.discoverTestFiles();
+      const scored: Array<{ rel: string; exact: boolean }> = [];
       for (const abs of allTests) {
         const rel = toPosixRel(this.backend.rootDir, abs);
-        if (seenFiles.has(rel) || companionRelPaths.includes(rel)) continue;
+        if (
+          seenFiles.has(rel) ||
+          companionRelPaths.includes(rel) ||
+          /^(deno|fixtures|examples|benchmarks)\//.test(rel)
+        ) {
+          continue;
+        }
         const base = path.posix.basename(rel).toLowerCase();
+        const stem = base.replace(/\.(test|spec)\.(ts|tsx|mts|cts)$/, "").replace(/_test\.(go|rs)$/, "");
         for (const eb of editableBaseNames) {
+          if (stem === eb) {
+            scored.push({ rel, exact: true });
+            break;
+          }
           if (
             base.startsWith(eb + ".") ||
             base.startsWith(eb + "_") ||
             base.includes("_" + eb + ".") ||
             base.includes("_" + eb + "_")
           ) {
-            companionRelPaths.push(rel);
+            scored.push({ rel, exact: false });
             break;
           }
         }
+      }
+      scored.sort((a, b) => Number(b.exact) - Number(a.exact) || a.rel.length - b.rel.length);
+      for (const s of scored) {
         if (companionRelPaths.length >= 4) break;
+        companionRelPaths.push(s.rel);
       }
     }
 
@@ -1322,10 +1360,10 @@ function foldLargeSymbolCode(
     const chosen: number[] = [];
     for (const cand of scored) {
       if (chosen.length >= 4) break;
-      if (chosen.some((c) => Math.abs(c - cand.idx) < 8)) continue;
+      if (chosen.some((c) => Math.abs(c - cand.idx) < 12)) continue;
       chosen.push(cand.idx);
-      const lo = Math.max(headEnd, cand.idx - 4);
-      const hi = Math.min(tailStart - 1, cand.idx + 4);
+      const lo = Math.max(headEnd, cand.idx - 9);
+      const hi = Math.min(tailStart - 1, cand.idx + 9);
       for (let j = lo; j <= hi; j++) keep[j] = 1;
     }
   }

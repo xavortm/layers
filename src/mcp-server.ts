@@ -484,7 +484,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${name}`);
   }
 
-  const res = await requestDaemonWithAutoStart(targetRoot, "POST", endpoint, args);
+  const daemonArgs = useCompact ? { ...args, include_compact: true } : args;
+  const res = await requestDaemonWithAutoStart(targetRoot, "POST", endpoint, daemonArgs);
   const dataObj =
     res.data && typeof res.data === "object" ? (res.data as Record<string, unknown>) : {};
   const isError =
@@ -496,6 +497,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   let text: string;
   if (!useCompact) {
     text = JSON.stringify(res.data);
+  } else if (typeof dataObj.compact === "string" && !isError) {
+    text = dataObj.compact;
   } else if (name === "layers_slice" && !isError) {
     text = formatCompactSlice(res.data as SliceResponse);
   } else if (name === "layers_expand") {

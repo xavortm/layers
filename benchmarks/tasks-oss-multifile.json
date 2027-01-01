@@ -21,16 +21,6 @@
     "verifyCmd": "go test -run 'TestHeader|TestRequest|TestResponse' ."
   },
   {
-    "id": "flask-strict-blueprint-endpoints",
-    "lang": "python",
-    "label": "Python",
-    "category": "cross-file-architecture-and-debugging",
-    "repo": "pallets/flask",
-    "ossDir": "flask",
-    "prompt": "Add a `has_endpoint(endpoint: str) -> bool` method on Flask's application class (checking registered `view_functions`) and a `strict_endpoint_check: bool = False` option on `Blueprint` wired through Flask's sansio blueprint/app registration layer so that registering a blueprint raises `ValueError` if any of its endpoints already exist on the app when `strict_endpoint_check=True`. Add pytest unit tests verifying `has_endpoint`, normal registration with `strict_endpoint_check=False`, and duplicate-endpoint rejection with `strict_endpoint_check=True`.",
-    "verifyCmd": "uv run --with pytest --with werkzeug --with jinja2 --with itsdangerous --with click --with blinker --with markupsafe pytest tests/test_blueprints.py -q"
-  },
-  {
     "id": "ripgrep-printer-max-line-stat",
     "lang": "rust",
     "label": "Rust",
