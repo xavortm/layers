@@ -393,7 +393,11 @@ export function formatCompactSlice(s: SliceResponse): string {
     for (const fp of s.edit_footprint) {
       out.push(`like ${fp.exemplar}:`);
       for (const st of fp.sites) {
-        out.push(`${st.file}:${st.line}${st.symbol ? ` [${st.symbol}]` : ""}`);
+        const shortSym =
+          st.symbol && st.symbol.startsWith(`${st.file}::`)
+            ? st.symbol.slice(st.file.length + 2)
+            : st.symbol;
+        out.push(`${st.file}:${st.line}${shortSym ? ` [${shortSym}]` : ""}`);
         out.push(st.snippet);
       }
     }
