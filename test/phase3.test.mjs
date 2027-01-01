@@ -623,4 +623,89 @@ describe("layers Phase 3 (MCP, V8 coverage, Hybrid RRF)", () => {
       await daemon.stop();
     }
   });
+
+  it("gates tools/list on small repos in --auto-gate mode and enables on large repos", async () => {
+    const smallDir = makeIndirectRepo();
+    dirs.push(smallDir);
+
+    const largeDir = makeIndirectRepo();
+    dirs.push(largeDir);
+    const bigLines = Array.from({ length: 420 }, (_, i) => `export const BIG_CONST_${i} = ${i};`).join("\n");
+    fs.writeFileSync(path.join(largeDir, "src/big.ts"), `${bigLines}\n`);
+
+    const listToolsFor = async (rootDir, extraArgs) => {
+      const child = spawn(process.execPath, [MCP_PATH, "--root", rootDir, ...extraArgs], {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const rl = readline.createInterface({ input: child.stdout });
+      const pending = new Map();
+      rl.on("line", (line) => {
+        const msg = JSON.parse(line);
+        const resolve = pending.get(msg.id);
+        if (resolve) {
+          pending.delete(msg.id);
+          resolve(msg);
+        }
+      });
+      let reqId = 0;
+      const call = (method, params = {}) =>
+        new Promise((resolve) => {
+          const id = ++reqId;
+          pending.set(id, resolve);
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+        });
+
+      try {
+        await call("initialize", {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "test-gate", version: "1.0" },
+        });
+        const list = await call("tools/list");
+        return list.result.tools;
+      } finally {
+        rl.close();
+        child.kill();
+      }
+    };
+
+    const smallTools = await listToolsFor(smallDir, ["--wedge", "--auto-gate"]);
+    assert.deepEqual(smallTools, [], "small repo should expose 0 tools under --auto-gate");
+
+    const largeTools = await listToolsFor(largeDir, ["--wedge", "--auto-gate"]);
+    assert.deepEqual(
+      largeTools.map((t) => t.name),
+      ["layers_slice", "layers_expand", "layers_verify"]
+    );
+    const sliceTool = largeTools.find((t) => t.name === "layers_slice");
+    assert.ok(sliceTool.description.includes(">=500 LOC"), `expected size guard in description: ${sliceTool.description}`);
+  });
+
+  it("uses small-file verbatim fast-path for <=300 LOC targets and standard slice for large files", async () => {
+    const { formatCompactSlice } = await import("../dist/client.js");
+    const dir = makeIndirectRepo();
+    dirs.push(dir);
+    const bigBody = Array.from({ length: 340 }, (_, i) => `  const v${i} = x + ${i};`).join("\n");
+    fs.writeFileSync(
+      path.join(dir, "src/large.ts"),
+      `export function computeLarge(x: number): number {\n${bigBody}\n  return x;\n}\n`
+    );
+
+    const daemon = new LayersDaemon(dir, 0);
+    await daemon.start();
+    try {
+      const smallSlice = await daemon.slicer.buildSlice({ query: "PaymentEngine charge" });
+      assert.ok(smallSlice.verbatim_files && smallSlice.verbatim_files.length >= 1, "small file triggers verbatim_files");
+      const smallCompact = formatCompactSlice(smallSlice);
+      assert.ok(smallCompact.includes("## FILES (small — full verbatim, no expand/read needed)"), smallCompact);
+      assert.ok(smallCompact.includes("PaymentEngine.charge"), smallCompact);
+
+      const largeSlice = await daemon.slicer.buildSlice({ query: "computeLarge", file: "src/large.ts" });
+      assert.equal(largeSlice.verbatim_files, undefined, "large file (>300 LOC) skips verbatim_files");
+      const largeCompact = formatCompactSlice(largeSlice);
+      assert.ok(largeCompact.includes("## EDITABLE"), largeCompact);
+    } finally {
+      await daemon.stop();
+    }
+  });
 });

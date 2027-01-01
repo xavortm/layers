@@ -75,14 +75,14 @@ Add `layers-mcp` to your MCP client (Antigravity, Claude Code, Cursor, etc.):
 
 To allow one MCP server to handle multiple projects, pass `--allow-roots /path/a,/path/b`.
 
-For the lowest token overhead (Wedge workflow: `layers_slice` + `layers_expand` + `layers_verify` with native `edit_file`), pass `--wedge` (or set `LAYERS_WEDGE=1`):
+For the lowest token overhead (Wedge workflow: `layers_slice` + `layers_expand` + `layers_verify` with native `edit_file`), pass `--wedge` (or set `LAYERS_WEDGE=1`). To automatically hide tools (`tools: []`) on small or unsupported repos where direct `read_file`/`edit_file` is cheaper, also pass `--auto-gate` (or `LAYERS_AUTO_GATE=1`; threshold configurable via `--min-loc 400` / `LAYERS_MIN_LOC`):
 
 ```json
 {
   "mcpServers": {
     "layers": {
       "command": "/path/to/layers/bin/layers-mcp",
-      "args": ["--root", "/path/to/your/workspace", "--wedge"]
+      "args": ["--root", "/path/to/your/workspace", "--wedge", "--auto-gate"]
     }
   }
 }

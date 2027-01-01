@@ -226,4 +226,130 @@ describe("layers Universal Rust Tree-sitter support (13 languages)", () => {
     assert.ok(daemon.index.getSymbol("api/srv.go::GoFn"));
     assert.ok(daemon.index.getSymbol("core/lib.rs::rs_fn"));
   });
+
+  it("promotes small-fan-in Rust printer sinks into editable slice and respects file filter on include_callers", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "layers-rs-sinks-"));
+    tempDirs.push(dir);
+    fs.mkdirSync(path.join(dir, "crates/printer/src"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "crates/core"), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(dir, "Cargo.toml"),
+      `[package]\nname = "sinkdemo"\nversion = "0.1.0"\nedition = "2021"\n`
+    );
+
+    fs.writeFileSync(
+      path.join(dir, "crates/printer/src/stats.rs"),
+      `#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    matched_lines: u64,
+}
+impl Stats {
+    pub fn add_matched_lines(&mut self, n: u64) {
+        self.matched_lines += n;
+    }
+    pub fn merge(&mut self, rhs: &Stats) {
+        self.matched_lines += rhs.matched_lines;
+        let _keep = self.matched_lines;
+        let _keep2 = _keep;
+    }
+}
+`
+    );
+
+    fs.writeFileSync(
+      path.join(dir, "crates/printer/src/standard.rs"),
+      `use crate::stats::Stats;
+pub struct Standard;
+pub struct StandardSink { stats: Stats }
+impl StandardSink {
+    pub fn matched(&mut self, n: u64) {
+        self.stats.add_matched_lines(n);
+    }
+}
+`
+    );
+
+    fs.writeFileSync(
+      path.join(dir, "crates/printer/src/summary.rs"),
+      `use crate::stats::Stats;
+pub struct Summary;
+pub struct SummarySink { stats: Stats }
+impl SummarySink {
+    pub fn matched(&mut self, n: u64) {
+        self.stats.add_matched_lines(n);
+    }
+}
+`
+    );
+
+    fs.writeFileSync(
+      path.join(dir, "crates/printer/src/json.rs"),
+      `use crate::stats::Stats;
+pub struct JSON;
+pub struct JSONSink { stats: Stats }
+impl JSONSink {
+    pub fn matched(&mut self, n: u64) {
+        self.stats.add_matched_lines(n);
+    }
+}
+`
+    );
+
+    fs.writeFileSync(
+      path.join(dir, "crates/core/flags.rs"),
+      `#[derive(Debug)]
+struct JSON;
+#[derive(Debug)]
+struct Stats;
+pub fn print_stats(s: &mut crate::stats::Stats) {
+    s.add_matched_lines(1);
+}
+`
+    );
+
+    const daemon = new LayersDaemon(dir, 0);
+    daemons.push(daemon);
+    await daemon.ready();
+
+    // 1. Multi-focal query promotes all 3 printer sinks directly into ## EDITABLE
+    const multi = await daemon.slicer.buildSlice({
+      query: "Stats add_matched_lines Standard Summary JSON",
+    });
+    const editableIds = multi.editable.map((e) => e.id);
+    const idxStats = editableIds.indexOf("crates/printer/src/stats.rs::Stats.add_matched_lines");
+    const idxStd = editableIds.indexOf("crates/printer/src/standard.rs::StandardSink.matched");
+    const idxSum = editableIds.indexOf("crates/printer/src/summary.rs::SummarySink.matched");
+    const idxJson = editableIds.indexOf("crates/printer/src/json.rs::JSONSink.matched");
+    const idxMarker = editableIds.indexOf("crates/core/flags.rs::JSON");
+    assert.ok(idxStats >= 0, "Stats.add_matched_lines should be in editable");
+    assert.ok(idxStd >= 0, "StandardSink.matched should be in editable");
+    assert.ok(idxSum >= 0, "SummarySink.matched should be in editable");
+    assert.ok(idxJson >= 0, "JSONSink.matched should be in editable");
+    assert.ok(
+      idxMarker === -1 || (idxMarker > idxStd && idxMarker > idxSum && idxMarker > idxJson),
+      `disconnected marker struct should be demoted behind all 3 printer sinks, got order: ${JSON.stringify(editableIds)}`
+    );
+
+    // 2. fileFilter + include_callers prioritizes in-filter callers over external crate callers
+    const filtered = await daemon.slicer.buildSlice({
+      query: "add_matched_lines",
+      file: "crates/printer/**",
+      include_callers: true,
+    });
+    const filteredFiles = filtered.editable.map((e) => e.file);
+    const idxExt = filteredFiles.indexOf("crates/core/flags.rs");
+    for (const printerFile of [
+      "crates/printer/src/standard.rs",
+      "crates/printer/src/summary.rs",
+      "crates/printer/src/json.rs",
+    ]) {
+      const idxP = filteredFiles.indexOf(printerFile);
+      assert.ok(idxP >= 0, `Expected ${printerFile} in editable, got: ${JSON.stringify(filteredFiles)}`);
+      assert.ok(
+        idxExt === -1 || idxP < idxExt,
+        `Expected ${printerFile} ahead of external crate caller, got: ${JSON.stringify(filteredFiles)}`
+      );
+    }
+  });
 });

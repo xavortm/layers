@@ -390,3 +390,95 @@ export class AsyncMutex {
     }
   }
 }
+
+const SUPPORTED_GATE_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".go", ".rs"]);
+
+export interface WorkspaceGateOptions {
+  minFileLines?: number;
+  minTotalLines?: number;
+  maxFilesToScan?: number;
+  maxDirsToVisit?: number;
+}
+
+/**
+ * Fast, bounded workspace check used by `--auto-gate` to decide whether exposing
+ * `layers` MCP tools is worthwhile for the given root(s).
+ * Returns `true` as soon as any supported TS/Go/Rust file has >= `minFileLines`
+ * (default 400), total supported LOC >= `minTotalLines` (default `minFileLines * 4`),
+ * or the scan hits its traversal budget (fail-open on large/multi-project roots).
+ */
+export function shouldEnableLayersForRoots(
+  roots: Iterable<string>,
+  opts: WorkspaceGateOptions = {}
+): boolean {
+  const minFileLines = Math.max(1, Math.floor(opts.minFileLines ?? 400));
+  const minTotalLines = Math.max(minFileLines, Math.floor(opts.minTotalLines ?? minFileLines * 4));
+  const maxFilesToScan = Math.max(10, Math.floor(opts.maxFilesToScan ?? 250));
+  const maxDirsToVisit = Math.max(10, Math.floor(opts.maxDirsToVisit ?? 150));
+
+  let totalLines = 0;
+  let scannedFiles = 0;
+  let visitedDirs = 0;
+
+  for (const rootDir of roots) {
+    if (!rootDir || !fs.existsSync(rootDir)) continue;
+    let isIgnored: (rel: string, isDir: boolean) => boolean;
+    try {
+      isIgnored = createWorkspaceIgnoreMatcher(rootDir);
+    } catch {
+      isIgnored = () => false;
+    }
+
+    const queue: string[] = [""];
+    while (queue.length > 0) {
+      if (visitedDirs >= maxDirsToVisit || scannedFiles >= maxFilesToScan) {
+        return true; // Fail-open for large or multi-project workspaces
+      }
+      const relDir = queue.shift()!;
+      visitedDirs++;
+      const absDir = relDir ? path.join(rootDir, relDir) : rootDir;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(absDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const entry of entries) {
+        if (entry.name.startsWith(".")) continue;
+        const relPath = relDir ? `${relDir}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          if (WORKSPACE_IGNORED_DIRS.has(entry.name) || isIgnored(relPath, true)) continue;
+          queue.push(relPath);
+        } else if (entry.isFile()) {
+          const ext = path.extname(entry.name).toLowerCase();
+          if (!SUPPORTED_GATE_EXTS.has(ext)) continue;
+          if (isIgnored(relPath, false)) continue;
+
+          scannedFiles++;
+          if (scannedFiles > maxFilesToScan) return true;
+
+          const absFile = path.join(absDir, entry.name);
+          try {
+            const stat = fs.statSync(absFile);
+            if (stat.size === 0) continue;
+            if (stat.size >= 512_000) return true;
+            const buf = fs.readFileSync(absFile);
+            let newlines = 0;
+            for (let i = 0; i < buf.length; i++) {
+              if (buf[i] === 0x0a) newlines++;
+            }
+            const lines = newlines + (buf[buf.length - 1] === 0x0a ? 0 : 1);
+            if (lines >= minFileLines) return true;
+            totalLines += lines;
+            if (totalLines >= minTotalLines) return true;
+          } catch {
+            // ignore unreadable file
+          }
+        }
+      }
+    }
+  }
+
+  return false;
+}

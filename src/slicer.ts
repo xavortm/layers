@@ -22,6 +22,7 @@ import {
   SymbolKind,
   TestFileHint,
   TypeSliceItem,
+  VerbatimFileItem,
 } from "./types.js";
 import {
   createWorkspaceIgnoreMatcher,
@@ -163,7 +164,7 @@ export class Slicer {
 
     const bridgeBonusMap = new Map<string, number>();
     let targetIds = (
-      await this.computeConnectedTargets(seedIds, new Set(req.seeds ?? []), bridgeBonusMap)
+      await this.computeConnectedTargets(seedIds, new Set(req.seeds ?? []), bridgeBonusMap, fileFilter)
     ).filter((id) => !excludeSet.has(id));
 
     const explicitSeeds = new Set<string>(req.seeds ?? []);
@@ -189,6 +190,9 @@ export class Slicer {
       for (let sIdx = 0; sIdx < seedIds.length; sIdx++) {
         const sId = seedIds[sIdx];
         const refs = [...this.index.getReferencedBy(sId)].sort((a, b) => {
+          const aOut = fileFilter && !fileFilter(a.file) ? 1 : 0;
+          const bOut = fileFilter && !fileFilter(b.file) ? 1 : 0;
+          if (aOut !== bOut) return aOut - bOut;
           const sa = this.index.getSymbol(a.targetId);
           const sb = this.index.getSymbol(b.targetId);
           const aTest = sa?.kind === "test" || this.backend.isTestFile(a.file) ? 1 : 0;
@@ -198,13 +202,15 @@ export class Slicer {
         for (const r of refs) {
           if (addedCallers >= 8) break;
           if (targetedParents.has(r.targetId)) continue;
+          const outOfFilter = !!(fileFilter && !fileFilter(r.file));
+          if (outOfFilter && addedCallers >= 4) continue;
           if (!seenT.has(r.targetId)) {
             seenT.add(r.targetId);
             callerAddedSet.add(r.targetId);
             const addedSym = this.index.getSymbol(r.targetId);
             if (addedSym?.parentId) targetedParents.add(addedSym.parentId);
             const isTestCaller = addedSym?.kind === "test" || this.backend.isTestFile(r.file);
-            if (sIdx < 2 && !isTestCaller && topSeedCallers.length < 4) {
+            if (sIdx < 2 && !isTestCaller && !outOfFilter && topSeedCallers.length < 4) {
               topSeedCallers.push(r.targetId);
             } else {
               targetIds.push(r.targetId);
@@ -223,7 +229,7 @@ export class Slicer {
       }
     }
 
-    const editableBudget = Math.floor(budget * 0.64);
+    const editableBudget = Math.floor(budget * 0.7);
     const footprintReserve = Math.min(200, Math.floor(budget * 0.1));
     const tierBudgetCap = Math.max(400, budget - footprintReserve);
     const queryTerms = req.query
@@ -328,11 +334,11 @@ export class Slicer {
               marginal += facetWeights[fIdx] * (Math.sqrt(cov[fIdx] + r) - Math.sqrt(cov[fIdx]));
             }
           } else {
-            // Graph-discovered Adamic-Adar bridge / sibling combinator / PPR neighbor
-            marginal = 0.22 + Math.min(1.4, bridgeBonusMap.get(id) ?? 0);
+            // Graph-discovered Adamic-Adar bridge / sibling combinator / small-fan-in caller
+            marginal = 0.22 + Math.min(2.8, bridgeBonusMap.get(id) ?? 0);
           }
           if (rel && bridgeBonusMap.has(id)) {
-            marginal += Math.min(1.0, bridgeBonusMap.get(id)!);
+            marginal += Math.min(1.8, bridgeBonusMap.get(id)!);
           }
           // File diversity bonus: encourages covering all distinct files mentioned in a multi-file task
           if (!seenFiles.has(sym.file)) {
@@ -357,11 +363,22 @@ export class Slicer {
           // Effective token cost: large containers are rendered as compact skeletons, not full bodies;
           // floor at 55 tok so 1-line stubs/flags don't artificially dominate real methods/classes.
           const lineCount = sym.endLine - sym.startLine + 1;
+          // Demote disconnected tiny marker/namesake structs (e.g. `struct JSON;`, `type noCopy struct{}`)
+          // when a real connected cluster exists among candidates.
+          if (
+            seedCoherence.size > 0 &&
+            coh === 0 &&
+            aaAffinity === 0 &&
+            TYPE_KINDS.has(sym.kind) &&
+            (lineCount <= 8 || (lineCount <= 12 && this.index.getChildren(sym.id).length === 0))
+          ) {
+            marginal *= 0.3;
+          }
           const isSkeletonizedContainer =
             CONTAINER_KINDS.has(sym.kind) && lineCount > 70 && this.index.getChildren(sym.id).length > 0;
           const estCost = isSkeletonizedContainer
             ? 140
-            : Math.max(55, Math.min(420, estimateTokens(sym.code)));
+            : Math.max(55, Math.min(260, estimateTokens(sym.code)));
           const gainPerTok = marginal / Math.pow(estCost, 0.4);
           if (gainPerTok > bestGain) {
             bestGain = gainPerTok;
@@ -964,11 +981,73 @@ export class Slicer {
       }
     }
 
+    // Small-file verbatim fast-path: if all matched editable symbols live in 1-2 small files
+    // (<= 300 combined lines and within budget), attach full verbatim files so compact output
+    // avoids redundant slicing + follow-up expand/read round-trips.
+    let verbatimFiles: VerbatimFileItem[] | undefined;
+    if (
+      editable.length > 0 &&
+      skeletons.length === 0 &&
+      !(req.exclude_ids && req.exclude_ids.length > 0)
+    ) {
+      const symsByFile = new Map<string, string[]>();
+      for (const ed of editable) {
+        let arr = symsByFile.get(ed.file);
+        if (!arr) {
+          arr = [];
+          symsByFile.set(ed.file, arr);
+        }
+        arr.push(ed.id);
+      }
+      if (symsByFile.size >= 1 && symsByFile.size <= 2) {
+        const candidates: VerbatimFileItem[] = [];
+        let combinedLines = 0;
+        let combinedTokens = 0;
+        let eligible = true;
+        const nonEditableTokens = Math.max(0, usedTokens - tier1Used);
+        const maxVerbatimTokens = Math.max(400, budget - nonEditableTokens);
+        for (const [relFile, symIds] of symsByFile) {
+          const abs = toAbsPath(this.backend.rootDir, relFile);
+          let content = this.backend.getFileText(abs);
+          if (content === undefined) {
+            if (!fs.existsSync(abs)) {
+              eligible = false;
+              break;
+            }
+            try {
+              content = fs.readFileSync(abs, "utf8");
+            } catch {
+              eligible = false;
+              break;
+            }
+          }
+          const totalLines = content.length === 0 ? 0 : content.split("\n").length;
+          combinedLines += totalLines;
+          combinedTokens += estimateTokens(content) + 16;
+          if (combinedLines > 300 || combinedTokens > maxVerbatimTokens) {
+            eligible = false;
+            break;
+          }
+          candidates.push({
+            file: relFile,
+            total_lines: totalLines,
+            symbols: symIds,
+            content: content.replace(/\n+$/, ""),
+          });
+        }
+        if (eligible && candidates.length > 0) {
+          verbatimFiles = candidates;
+          usedTokens = nonEditableTokens + combinedTokens;
+        }
+      }
+    }
+
     return {
       budget,
       estimated_tokens: usedTokens,
       seeds: seedIds,
       editable,
+      verbatim_files: verbatimFiles,
       skeletons: skeletons.length > 0 ? skeletons : undefined,
       types,
       callees,
@@ -1648,7 +1727,8 @@ export class Slicer {
   private async computeConnectedTargets(
     seedIds: string[],
     explicitSeeds: Set<string> = new Set(),
-    bridgeBonusMap?: Map<string, number>
+    bridgeBonusMap?: Map<string, number>,
+    fileFilter?: (relFile: string) => boolean
   ): Promise<string[]> {
     const ordered: string[] = [...seedIds];
     const seen = new Set<string>(seedIds);
@@ -1665,11 +1745,14 @@ export class Slicer {
       "copyto",
     ]);
 
-    for (const sId of seedIds) {
+    for (let sIdx = 0; sIdx < seedIds.length; sIdx++) {
+      const sId = seedIds[sIdx];
       const sym = this.index.getSymbol(sId);
       if (!sym) continue;
       if (IMPLEMENTABLE_KINDS.has(sym.kind)) {
         for (const implId of await this.backend.findImplementations(sym, this.index, 3)) {
+          const implSym = this.index.getSymbol(implId);
+          if (fileFilter && implSym && !fileFilter(implSym.file)) continue;
           if (!seen.has(implId)) {
             seen.add(implId);
             ordered.push(implId);
@@ -1699,6 +1782,7 @@ export class Slicer {
                 // Prefer non-trivial implementations (e.g. 12L `fn add(self, rhs: Stats)`) over 3L wrappers
                 .sort((a, b) => (b.endLine - b.startLine) - (a.endLine - a.startLine));
               let addedSibs = 0;
+              let insertAt = ordered.indexOf(sId) + 1;
               const seenShort = new Set<string>();
               for (const c of combinators) {
                 if (addedSibs >= 2) break;
@@ -1706,12 +1790,55 @@ export class Slicer {
                 if (seenShort.has(rawShort)) continue;
                 seenShort.add(rawShort);
                 seen.add(c.id);
-                ordered.push(c.id);
+                ordered.splice(insertAt, 0, c.id);
+                insertAt++;
                 // Give the primary structural combinator (longest non-trivial impl) higher bonus than secondary
                 const sibBonus = addedSibs === 0 ? 1.35 : 0.95;
                 bridgeBonusMap?.set(c.id, Math.max(bridgeBonusMap.get(c.id) ?? 0, sibBonus));
                 addedSibs++;
               }
+            }
+          }
+        }
+      }
+      // Small-fan-in cross-file caller/sink promotion for top seeds (e.g. Rust `Stats::add_matched_lines`
+      // -> `StandardSink::matched`, `SummarySink::matched`, `JSONSink::matched`):
+      // When a top non-container seed has 1-5 cross-file non-test callers and at least one lives in
+      // another seed file (or matches fileFilter), promote up to 4 of them with high priority so
+      // multi-file edits don't require 3+ sequential layers_expand calls.
+      if (sIdx < 2 && !explicitSeeds.has(sId) && !CONTAINER_KINDS.has(sym.kind) && sym.kind !== "test") {
+        const crossCallers = this.index
+          .getReferencedBy(sId)
+          .map((r) => this.index.getSymbol(r.targetId))
+          .filter(
+            (cs): cs is IndexedSymbol =>
+              !!cs &&
+              cs.file !== sym.file &&
+              cs.kind !== "test" &&
+              !this.backend.isTestFile(cs.file) &&
+              !CONTAINER_KINDS.has(cs.kind) &&
+              (!fileFilter || fileFilter(cs.file))
+          );
+        const uniqueCross = new Map<string, IndexedSymbol>();
+        for (const cs of crossCallers) uniqueCross.set(cs.id, cs);
+        const uniqList = Array.from(uniqueCross.values());
+        if (uniqList.length >= 1 && uniqList.length <= 5) {
+          const otherSeedFiles = new Set<string>();
+          for (const otherId of seedIds) {
+            const os = this.index.getSymbol(otherId);
+            if (os && os.file !== sym.file) otherSeedFiles.add(os.file);
+          }
+          const overlapsSeedFiles = uniqList.some((cs) => otherSeedFiles.has(cs.file));
+          if (overlapsSeedFiles || !!fileFilter) {
+            let promotedCallers = 0;
+            for (const cs of uniqList) {
+              if (promotedCallers >= 4) break;
+              if (!seen.has(cs.id)) {
+                seen.add(cs.id);
+                ordered.push(cs.id);
+              }
+              bridgeBonusMap?.set(cs.id, Math.max(bridgeBonusMap.get(cs.id) ?? 0, 2.8));
+              promotedCallers++;
             }
           }
         }
@@ -1786,6 +1913,7 @@ export class Slicer {
           if (
             !nbSym ||
             nbSym.kind === "test" ||
+            TYPE_KINDS.has(nbSym.kind) ||
             this.backend.isTestFile(nbSym.file) ||
             nbSym.file === aSym.file ||
             !seedFiles.has(nbSym.file)
@@ -1811,6 +1939,7 @@ export class Slicer {
             if (
               bSym &&
               bSym.kind !== "test" &&
+              !TYPE_KINDS.has(bSym.kind) &&
               !this.backend.isTestFile(bSym.file) &&
               this.index.getReferencedBy(bridge).length <= 16
             ) {
@@ -1831,7 +1960,7 @@ export class Slicer {
         if (addedBridges >= 6) break;
         if (seen.has(bId)) continue;
         const bSym = this.index.getSymbol(bId);
-        if (!bSym) continue;
+        if (!bSym || (fileFilter && !fileFilter(bSym.file))) continue;
         const fc = perFileCount.get(bSym.file) ?? 0;
         if (fc >= 2) continue;
         perFileCount.set(bSym.file, fc + 1);
@@ -1856,6 +1985,7 @@ export class Slicer {
           if (seen.has(id) || score < 0.08) return false;
           const s = this.index.getSymbol(id);
           if (!s || s.kind === "test" || this.backend.isTestFile(s.file)) return false;
+          if (fileFilter && !fileFilter(s.file)) return false;
           if (CONTAINER_KINDS.has(s.kind) && s.endLine - s.startLine > 70) return false;
           return true;
         })
@@ -2098,7 +2228,7 @@ function compactEnclosingScope(scope: string): string {
       first.startsWith("from ") ||
       first.startsWith("#include");
     if (isImportBlock && bLines.length > 4) {
-      // Collapse multi-line statement into compact lines (max 4 lines)
+      // Collapse multi-line statement into compact lines (max 2 lines for Rust `use`, 4 for others)
       const collapsed = block
         .replace(/\{\s*\n\s*/g, "{ ")
         .replace(/\n\s*\}/g, " }")
@@ -2106,7 +2236,18 @@ function compactEnclosingScope(scope: string): string {
         .split("\n")
         .map((l) => l.trimEnd())
         .filter((l) => l.length > 0);
-      const kept = collapsed.slice(0, 4).map((l) => (l.length > 140 ? l.slice(0, 137) + "..." : l));
+      const isRustUse = first.startsWith("use ");
+      const prioritized = isRustUse
+        ? [
+            ...collapsed.filter((l) => /\b(crate|super)::/i.test(l)),
+            ...collapsed.filter((l) => !/\b(crate|super)::/i.test(l)),
+          ]
+        : collapsed;
+      const maxImportLines = isRustUse ? 2 : 4;
+      const maxLineLen = isRustUse ? 110 : 140;
+      const kept = prioritized
+        .slice(0, maxImportLines)
+        .map((l) => (l.length > maxLineLen ? l.slice(0, maxLineLen - 3) + "..." : l));
       outBlocks.push(kept.join("\n"));
       totalLines += kept.length;
     } else if (totalLines + bLines.length <= 12) {

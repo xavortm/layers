@@ -318,7 +318,16 @@ export function formatCompactSlice(s: SliceResponse): string {
   const out: string[] = [];
   out.push(`=== SLICE (~${s.estimated_tokens}/${s.budget} tok) ===`);
 
-  if (s.editable.length > 0) {
+  const verbatimFileSet = new Set<string>();
+  if (s.verbatim_files && s.verbatim_files.length > 0) {
+    out.push("\n## FILES (small — full verbatim, no expand/read needed)");
+    for (const vf of s.verbatim_files) {
+      verbatimFileSet.add(vf.file);
+      const symList = vf.symbols.length > 0 ? ` | symbols: ${vf.symbols.join(", ")}` : "";
+      out.push(`--- ${vf.file} (1-${vf.total_lines}L)${symList} ---`);
+      out.push(vf.content);
+    }
+  } else if (s.editable.length > 0) {
     out.push("\n## EDITABLE");
     appendEditableItems(out, s.editable);
   }
@@ -331,17 +340,25 @@ export function formatCompactSlice(s: SliceResponse): string {
     }
   }
 
-  if (s.types.length > 0) {
+  const externalTypes =
+    verbatimFileSet.size > 0
+      ? s.types.filter((t) => !verbatimFileSet.has(splitSymId(t.id)[0]))
+      : s.types;
+  if (externalTypes.length > 0) {
     out.push("\n## TYPES");
-    for (const t of s.types) {
+    for (const t of externalTypes) {
       out.push(`--- ${t.id} ---\n${compactTypeCode(t.code)}`);
     }
   }
 
-  if (s.callees.length > 0) {
+  const externalCallees =
+    verbatimFileSet.size > 0
+      ? s.callees.filter((c) => !verbatimFileSet.has(splitSymId(c.id)[0]))
+      : s.callees;
+  if (externalCallees.length > 0) {
     out.push("\n## CALLEES");
     const byFile = new Map<string, Array<{ sym: string; sig: string }>>();
-    for (const c of s.callees) {
+    for (const c of externalCallees) {
       const [file, sym] = splitSymId(c.id);
       const key = file || "";
       let arr = byFile.get(key);

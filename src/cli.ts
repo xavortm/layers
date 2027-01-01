@@ -149,6 +149,7 @@ async function main(): Promise<void> {
     const body = jsonInput ?? {
       query: typeof flags.query === "string" ? flags.query : undefined,
       seeds: Array.isArray(flags.seed) ? flags.seed : undefined,
+      file: typeof flags.file === "string" ? flags.file : undefined,
       exclude_ids: Array.isArray(flags["exclude-id"]) ? flags["exclude-id"] : undefined,
       budget: typeof flags.budget === "string" ? Number(flags.budget) : undefined,
       include_callers: flags["include-callers"] === true,

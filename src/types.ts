@@ -105,11 +105,19 @@ export interface ExemplarFootprintItem {
   sites: ExemplarSiteItem[];
 }
 
+export interface VerbatimFileItem {
+  file: string;
+  total_lines: number;
+  symbols: string[];
+  content: string;
+}
+
 export interface SliceResponse {
   budget: number;
   estimated_tokens: number;
   seeds: string[];
   editable: EditableSliceItem[];
+  verbatim_files?: VerbatimFileItem[];
   skeletons?: SkeletonSliceItem[];
   types: TypeSliceItem[];
   callees: ContractSliceItem[];

@@ -26,7 +26,7 @@ import {
   UndoResponse,
   VerifyResponse,
 } from "./types.js";
-import { canonicalRoot } from "./util.js";
+import { canonicalRoot, shouldEnableLayersForRoots } from "./util.js";
 
 const SERVER_VERSION = "0.2.0";
 
@@ -266,7 +266,8 @@ const TOOLS = [
 const WEDGE_TOOLS = [
   {
     name: "layers_slice",
-    description: "Token-budgeted symbol slice (bodies, scope, types, contracts, tests, callers).",
+    description:
+      "Token-budgeted symbol slice (bodies, scope, types, contracts, tests, callers). Use for >=500 LOC or unfamiliar multi-file TS/Go/Rust tasks; skip for <400 LOC or known file paths.",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
@@ -335,10 +336,18 @@ const WEDGE_TOOLS = [
   },
 ];
 
-function parseServerConfig(): { rootDir: string; allowedRoots: string[]; wedge: boolean } {
+function parseServerConfig(): {
+  rootDir: string;
+  allowedRoots: string[];
+  wedge: boolean;
+  autoGate: boolean;
+  minLoc: number;
+} {
   const args = process.argv.slice(2);
   let rootDir = process.env.LAYERS_ROOT ?? process.cwd();
   let wedge = process.env.LAYERS_WEDGE === "1" || process.env.LAYERS_WEDGE === "true";
+  let autoGate = process.env.LAYERS_AUTO_GATE === "1" || process.env.LAYERS_AUTO_GATE === "true";
+  let minLoc = Number(process.env.LAYERS_MIN_LOC ?? 400);
   const extraRoots: string[] = [];
 
   if (process.env.LAYERS_ALLOW_ROOTS) {
@@ -360,12 +369,19 @@ function parseServerConfig(): { rootDir: string; allowedRoots: string[]; wedge: 
       }
     } else if (args[i] === "--wedge") {
       wedge = true;
+    } else if (args[i] === "--auto-gate") {
+      autoGate = true;
+    } else if (args[i] === "--min-loc" && args[i + 1]) {
+      minLoc = Number(args[++i]);
+    } else if (args[i].startsWith("--min-loc=")) {
+      minLoc = Number(args[i].slice("--min-loc=".length));
     }
   }
 
+  if (!Number.isFinite(minLoc) || minLoc < 1) minLoc = 400;
   const canonicalMain = canonicalRoot(rootDir);
   const allowed = Array.from(new Set([canonicalMain, ...extraRoots.map((r) => canonicalRoot(r))]));
-  return { rootDir: canonicalMain, allowedRoots: allowed, wedge };
+  return { rootDir: canonicalMain, allowedRoots: allowed, wedge, autoGate, minLoc: Math.floor(minLoc) };
 }
 
 function isRootAllowed(candidate: string, allowedRoots: string[]): boolean {
@@ -376,6 +392,12 @@ function isRootAllowed(candidate: string, allowedRoots: string[]): boolean {
 const config = parseServerConfig();
 const allowedRoots = new Set<string>(config.allowedRoots);
 let defaultRootDir = config.rootDir;
+let lastToolsEnabled: boolean | null = null;
+
+function areToolsEnabled(): boolean {
+  if (!config.autoGate) return true;
+  return shouldEnableLayersForRoots(allowedRoots, { minFileLines: config.minLoc });
+}
 
 const server = new Server(
   {
@@ -384,7 +406,7 @@ const server = new Server(
   },
   {
     capabilities: {
-      tools: {},
+      tools: { listChanged: true },
     },
   }
 );
@@ -409,6 +431,13 @@ async function syncClientRoots(): Promise<void> {
     if (clientRoots.length > 0 && !process.env.LAYERS_ROOT && !process.argv.some((a) => a.startsWith("--root"))) {
       defaultRootDir = clientRoots[0];
     }
+    if (config.autoGate) {
+      const enabled = areToolsEnabled();
+      if (lastToolsEnabled !== null && enabled !== lastToolsEnabled) {
+        lastToolsEnabled = enabled;
+        await server.sendToolListChanged().catch(() => {});
+      }
+    }
   } catch {
     // Client may not support roots/list
   }
@@ -425,6 +454,11 @@ server.setNotificationHandler(RootsListChangedNotificationSchema, async () => {
 });
 
 server.setRequestHandler(ListToolsRequestSchema, async () => {
+  const enabled = areToolsEnabled();
+  lastToolsEnabled = enabled;
+  if (!enabled) {
+    return { tools: [] };
+  }
   return { tools: config.wedge ? WEDGE_TOOLS : TOOLS };
 });
 
