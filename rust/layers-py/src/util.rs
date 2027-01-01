@@ -1,6 +1,6 @@
 pub use layers_core::{
     canonicalize_best_effort, collapse_ws, detect_indent_step, full_sha, indent_block,
-    is_ignored_dir, short_sha, to_posix_rel, SourceMap, MAX_FILE_BYTES,
+    is_ignored_dir, safe_slice_prefix, short_sha, to_posix_rel, SourceMap, MAX_FILE_BYTES,
 };
 
 pub fn is_test_file(rel_path: &str) -> bool {

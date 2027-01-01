@@ -279,13 +279,12 @@ impl UniversalWorkspace {
     }
 
     fn resolve_target_for_ident(&self, fe: &FileEntry, ident: &str, parent_id: Option<&str>) -> Option<String> {
-        // 1. Same-file method on parent container
+        // 1. Same-file method on parent container (supports nested containers via parent_id)
         if let Some(pid) = parent_id {
-            if let Some(psym) = self.get_symbol(pid) {
-                let candidate_id = format!("{}::{}.{}", fe.rel_path, psym.name, ident);
-                if fe.symbol_by_id.contains_key(&candidate_id) {
-                    return Some(candidate_id);
-                }
+            let base = pid.split('@').next().unwrap_or(pid);
+            let candidate_id = format!("{}.{}", base, ident);
+            if fe.symbol_by_id.contains_key(&candidate_id) {
+                return Some(candidate_id);
             }
         }
         // 2. Same-file top-level symbol
@@ -445,18 +444,34 @@ impl UniversalWorkspace {
         let mut blocks: Vec<String> = Vec::new();
 
         if !fe.import_lines.is_empty() {
-            if fe.import_lines.len() > 12 {
-                let code_words = extract_words(&sym.code);
-                let filtered: Vec<String> = fe
-                    .import_lines
-                    .iter()
-                    .filter(|il| code_words.iter().any(|w| il.contains(w.as_str())))
-                    .cloned()
+            const MAX_SCOPE_IMPORTS: usize = 8;
+            const NOISE: &[&str] = &[
+                "include", "import", "using", "use", "from", "as", "require", "const", "let",
+                "var", "std", "System", "type", "value", "size", "int", "str", "bool", "void",
+                "char", "auto", "pub", "crate", "super", "self", "return", "true", "false",
+                "null", "static", "extern", "struct", "class", "enum",
+            ];
+            if fe.import_lines.len() > 6 {
+                let code_words: HashSet<String> = extract_words(&sym.code)
+                    .into_iter()
+                    .filter(|w| w.len() >= 3 && !NOISE.contains(&w.as_str()))
                     .collect();
+                let mut filtered: Vec<String> = Vec::new();
+                for il in &fe.import_lines {
+                    let il_words = extract_words(il);
+                    if il_words.iter().any(|w| code_words.contains(w)) {
+                        filtered.push(il.clone());
+                        if filtered.len() >= MAX_SCOPE_IMPORTS {
+                            break;
+                        }
+                    }
+                }
                 if !filtered.is_empty() {
                     blocks.push(filtered.join("\n"));
                 } else {
-                    blocks.push(fe.import_lines[..10].join("\n"));
+                    blocks.push(
+                        fe.import_lines[..fe.import_lines.len().min(4)].join("\n"),
+                    );
                 }
             } else {
                 blocks.push(fe.import_lines.join("\n"));
@@ -511,22 +526,25 @@ pub fn parse_tree(lang: LangId, content: &str) -> Option<Tree> {
     parser.parse(content, None)
 }
 
-pub fn find_first_syntax_error(tree: &Tree, smap: &SourceMap, text: &str) -> Option<(usize, String)> {
+pub fn collect_syntax_errors(tree: &Tree, smap: &SourceMap, text: &str) -> Vec<(usize, String)> {
     let root = tree.root_node();
     if !root.has_error() {
-        return None;
+        return Vec::new();
     }
+    let mut errors: Vec<(usize, String)> = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.is_missing() {
             let line = smap.byte_to_line(node.start_byte());
-            return Some((line, format!("Missing syntax element: {}", node.kind())));
+            errors.push((line, format!("Missing syntax element: {}", node.kind())));
+            continue;
         }
         if node.is_error() {
             let line = smap.byte_to_line(node.start_byte());
             let max_len = node.end_byte().saturating_sub(node.start_byte()).min(40);
             let snippet = safe_slice_prefix(text, node.start_byte(), max_len).trim();
-            return Some((line, format!("Syntax error near `{}`", snippet)));
+            errors.push((line, format!("Syntax error near `{}`", snippet)));
+            continue;
         }
         if node.has_error() {
             let mut cursor = node.walk();
@@ -538,7 +556,14 @@ pub fn find_first_syntax_error(tree: &Tree, smap: &SourceMap, text: &str) -> Opt
             }
         }
     }
-    Some((1, "Syntax error".to_string()))
+    if errors.is_empty() {
+        errors.push((1, "Syntax error".to_string()));
+    }
+    errors
+}
+
+pub fn find_first_syntax_error(tree: &Tree, smap: &SourceMap, text: &str) -> Option<(usize, String)> {
+    collect_syntax_errors(tree, smap, text).into_iter().next()
 }
 
 pub fn build_file_entry(rel_path: String, abs_path: String, lang: LangId, content: String) -> FileEntry {
@@ -624,6 +649,10 @@ fn node_text<'a>(node: Node, text: &'a str) -> &'a str {
 
 pub fn is_import_node(lang: LangId, spec: &LangSpec, node: Node, text: &str) -> bool {
     let k = node.kind();
+    if lang == LangId::JavaScript && matches!(k, "lexical_declaration" | "variable_declaration") {
+        let t = node_text(node, text);
+        return t.contains("require(") && !t.contains("function") && !t.contains("=>");
+    }
     if lang == LangId::Ruby && k == "call" {
         let t = node_text(node, text).trim_start();
         return t.starts_with("require ") || t.starts_with("require(") || t.starts_with("require_relative");
@@ -865,11 +894,8 @@ fn extract_c_declarator_name(node: Node, text: &str) -> Option<(String, usize, u
     None
 }
 
-fn decl_header_slice<'a>(node: Node, text: &'a str) -> &'a str {
-    let start = node.start_byte();
-    let end = node.end_byte();
-    let body_start = node
-        .child_by_field_name("body")
+fn find_body_start(node: Node) -> Option<usize> {
+    node.child_by_field_name("body")
         .or_else(|| {
             let mut cursor = node.walk();
             let found = node.children(&mut cursor).find(|ch| {
@@ -893,6 +919,25 @@ fn decl_header_slice<'a>(node: Node, text: &'a str) -> &'a str {
             found
         })
         .map(|b| b.start_byte())
+}
+
+fn decl_header_slice<'a>(node: Node, text: &'a str) -> &'a str {
+    let start = node.start_byte();
+    let end = node.end_byte();
+    let body_start = find_body_start(node)
+        .or_else(|| {
+            // For JS CommonJS assignments (`app.use = function use(fn) { ... }`),
+            // stop before the RHS function/class body instead of leaking the body into signature.
+            if node.kind() == "expression_statement" {
+                let mut cursor = node.walk();
+                let assign = node
+                    .children(&mut cursor)
+                    .find(|ch| ch.kind() == "assignment_expression")?;
+                let right = assign.child_by_field_name("right")?;
+                return find_body_start(right);
+            }
+            None
+        })
         .unwrap_or(end);
 
     if body_start > start && body_start <= text.len() {
@@ -904,10 +949,101 @@ fn decl_header_slice<'a>(node: Node, text: &'a str) -> &'a str {
     }
 }
 
+/// Skip leading annotation/attribute tokens (`@Foo(...)`, `[Attr(...)]`) using balanced
+/// delimiters and string awareness so verbose annotations never obscure declaration signatures.
+fn strip_leading_annotations(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'@' {
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || matches!(bytes[i], b'_' | b'.' | b':'))
+            {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'(' {
+                let mut depth = 0i32;
+                let mut in_str: Option<u8> = None;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if let Some(q) = in_str {
+                        if b == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if b == q {
+                            in_str = None;
+                        }
+                    } else if b == b'"' || b == b'\'' {
+                        in_str = Some(b);
+                    } else if b == b'(' {
+                        depth += 1;
+                    } else if b == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        } else if bytes[i] == b'[' {
+            let mut depth = 0i32;
+            let mut in_str: Option<u8> = None;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if let Some(q) = in_str {
+                    if b == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b == q {
+                        in_str = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    in_str = Some(b);
+                } else if b == b'[' {
+                    depth += 1;
+                } else if b == b']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    let rest = s[i..].trim_start();
+    if rest.is_empty() { s } else { rest }
+}
+
 fn extract_signature(node: Node, text: &str, _block_style: BlockStyle) -> String {
     let header = decl_header_slice(node, text);
-    let cleaned = header.trim_end().trim_end_matches('{').trim_end();
-    collapse_ws(cleaned, 160)
+    let cleaned = header.trim().trim_end_matches('{').trim_end();
+    let trimmed = if cleaned.len() > 100
+        && (cleaned.starts_with('@') || cleaned.starts_with('['))
+    {
+        strip_leading_annotations(cleaned)
+    } else {
+        cleaned
+    };
+    collapse_ws(trimmed, 160)
 }
 
 fn is_exported_decl(lang: LangId, node: Node, text: &str, name: &str, wrapped_export: bool) -> bool {
@@ -1077,14 +1213,16 @@ fn walk_declarations(
     for node in children {
         let k = node.kind();
 
-        // Top-level imports
+        // Top-level imports (deduplicated)
         if ctx.parent_id.is_none() && is_import_node(fe.lang, spec, node, &fe.content) {
             let line_txt = node_text(node, &fe.content).trim().to_string();
             if !line_txt.is_empty() {
                 for w in extract_words(&line_txt) {
                     fe.import_tokens.insert(w);
                 }
-                fe.import_lines.push(line_txt);
+                if !fe.import_lines.iter().any(|existing| existing == &line_txt) {
+                    fe.import_lines.push(line_txt);
+                }
             }
             if fe.lang != LangId::Ruby {
                 continue;
@@ -1214,6 +1352,10 @@ fn handle_decl_node(
             if ctx.parent_id.is_none() =>
         {
             handle_js_var_decl(fe, spec, node, outer_node, wrapped_export, seen_ids);
+            return;
+        }
+        (LangId::JavaScript, "expression_statement") if ctx.parent_id.is_none() => {
+            handle_js_expr_assign(fe, spec, node, seen_ids);
             return;
         }
 
@@ -1430,9 +1572,13 @@ fn handle_decl_node(
             found
         });
         if let Some(b) = body {
+            let qualified_parent = match ctx.parent_name {
+                Some(pn) => format!("{}.{}", pn, name),
+                None => name.clone(),
+            };
             let child_ctx = WalkCtx {
                 parent_id: Some(&sym_id),
-                parent_name: Some(&name),
+                parent_name: Some(&qualified_parent),
                 in_type_container: sym_kind != "module" || fe.lang == LangId::Ruby,
                 parent_exported: exported
                     && (fe.lang == LangId::JavaScript || (fe.lang == LangId::Rust && sym_kind == "trait")),
@@ -1493,6 +1639,126 @@ fn handle_js_var_decl(
                     seen_ids,
                 );
             }
+        }
+    }
+}
+
+/// Extract CommonJS / prototype / object-property function assignments:
+/// `app.use = function use(fn) { ... }`, `Router.prototype.handle = function() { ... }`,
+/// `exports.foo = (...) => { ... }`, `module.exports = function createApp() { ... }`.
+fn handle_js_expr_assign(
+    fe: &mut FileEntry,
+    spec: &LangSpec,
+    stmt_node: Node,
+    seen_ids: &mut HashSet<String>,
+) {
+    let mut cursor = stmt_node.walk();
+    let Some(assign) = stmt_node
+        .children(&mut cursor)
+        .find(|ch| ch.kind() == "assignment_expression")
+    else {
+        return;
+    };
+    let Some(left) = assign.child_by_field_name("left") else {
+        return;
+    };
+    let Some(right) = assign.child_by_field_name("right") else {
+        return;
+    };
+    let rk = right.kind();
+    let is_fn = matches!(rk, "function_expression" | "arrow_function" | "generator_function");
+    let is_cls = rk == "class";
+    if !is_fn && !is_cls {
+        return;
+    }
+
+    let lhs_raw = node_text(left, &fe.content).trim();
+    if lhs_raw.is_empty() || lhs_raw.contains('\n') || lhs_raw.len() > 80 {
+        return;
+    }
+
+    let (sym_name, sym_kind, name_start, name_end) =
+        if lhs_raw == "module.exports" || lhs_raw == "exports" {
+            if let Some(rn) = right.child_by_field_name("name") {
+                let n = node_text(rn, &fe.content).trim();
+                if !n.is_empty() {
+                    (
+                        n.to_string(),
+                        if is_cls { "class" } else { "function" },
+                        rn.start_byte(),
+                        rn.end_byte(),
+                    )
+                } else {
+                    (
+                        "default".to_string(),
+                        if is_cls { "class" } else { "function" },
+                        left.start_byte(),
+                        left.end_byte(),
+                    )
+                }
+            } else {
+                (
+                    "default".to_string(),
+                    if is_cls { "class" } else { "function" },
+                    left.start_byte(),
+                    left.end_byte(),
+                )
+            }
+        } else if let Some(rest) = lhs_raw
+            .strip_prefix("module.exports.")
+            .or_else(|| lhs_raw.strip_prefix("exports."))
+        {
+            let prop_node = left.child_by_field_name("property").unwrap_or(left);
+            (
+                rest.to_string(),
+                if is_cls { "class" } else { "function" },
+                prop_node.start_byte(),
+                prop_node.end_byte(),
+            )
+        } else if left.kind() == "member_expression" {
+            let cleaned = lhs_raw.replace(".prototype.", ".");
+            let prop_node = left.child_by_field_name("property").unwrap_or(left);
+            (
+                cleaned,
+                if is_cls { "class" } else { "method" },
+                prop_node.start_byte(),
+                prop_node.end_byte(),
+            )
+        } else {
+            return;
+        };
+
+    let top_ctx = WalkCtx {
+        parent_id: None,
+        parent_name: None,
+        in_type_container: false,
+        parent_exported: false,
+    };
+    let sym_id = register_symbol(
+        fe,
+        spec,
+        stmt_node,
+        stmt_node,
+        SymbolSpec {
+            kind: sym_kind,
+            name: sym_name.clone(),
+            name_start_byte: name_start,
+            name_end_byte: name_end,
+            exported: true,
+        },
+        &top_ctx,
+        seen_ids,
+    );
+
+    if is_cls {
+        if let Some(body) = right.child_by_field_name("body") {
+            let child_ctx = WalkCtx {
+                parent_id: Some(&sym_id),
+                parent_name: Some(&sym_name),
+                in_type_container: true,
+                parent_exported: true,
+            };
+            walk_declarations(fe, spec, body, &child_ctx, seen_ids);
         }
     }
 }

@@ -71,7 +71,7 @@ fn handle(ws: &mut UniversalWorkspace, req: RpcRequest) -> RpcResponse {
         "validate_syntax" => {
             let abs_path = p.get("absPath").and_then(|v| v.as_str()).unwrap_or("");
             let content = p.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let res = editor::validate_syntax(abs_path, content);
+            let res = editor::validate_syntax_in_workspace(ws, abs_path, content);
             ok_resp(id, serde_json::to_value(res).unwrap_or_default())
         }
         "plan_import" => {

@@ -375,6 +375,20 @@ export class UniversalBackend implements LanguageBackend {
   isTestFile(relPath: string): boolean {
     const lang = universalLangForPath(relPath);
     if (!lang || !this.activeSet.has(lang)) return false;
+    const lower = relPath.toLowerCase();
+    if (
+      lower.startsWith("tests/") ||
+      lower.startsWith("test/") ||
+      lower.includes("/tests/") ||
+      lower.includes("/test/") ||
+      lower.includes("/__tests__/") ||
+      lower.includes(".tests/") ||
+      lower.includes("/jvmtest/") ||
+      lower.includes("/commontest/") ||
+      lower.includes("/androidtest/")
+    ) {
+      return true;
+    }
     return UNIVERSAL_LANG_META[lang].isTestFile(relPath);
   }
 

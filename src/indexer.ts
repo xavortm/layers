@@ -4,6 +4,27 @@ import { fuseRankingsRRF, SubwordVectorIndex } from "./semantic.js";
 import { IndexedSymbol } from "./types.js";
 import { tokenizeForSearch, toPosixRel } from "./util.js";
 
+const NON_PROD_DIR_RE =
+  /(?:^|\/)(?:tests?|__tests__|examples?|benchmarks?|fixtures?|snapshots?)\//i;
+
+function queryWantsNonProd(terms: string[]): boolean {
+  return terms.some(
+    (t) =>
+      t === "test" ||
+      t === "tests" ||
+      t === "spec" ||
+      t === "example" ||
+      t === "examples" ||
+      t === "bench" ||
+      t === "benchmark" ||
+      t === "benchmarks" ||
+      t === "fixture" ||
+      t === "fixtures" ||
+      t === "snapshot" ||
+      t === "snapshots"
+  );
+}
+
 export interface RefEdge {
   targetId: string;
   file: string;
@@ -587,24 +608,30 @@ export class SymbolIndex {
     }
     if (lists.length === 0) return [];
 
-    // Detect explicit file mentions in the query (e.g. "header.go", "src/types.ts") to boost matching files
-    const mentionedFiles = (query.match(/[A-Za-z0-9_./-]+\.(?:ts|tsx|mts|cts|go|py)\b/gi) ?? []).map(
-      (f) => f.toLowerCase()
-    );
+    // Detect explicit file mentions in the query (e.g. "header.go", "src/types.ts", "HttpUrl.kt") to boost matching files
+    const mentionedFiles = (
+      query.match(
+        /[A-Za-z0-9_./-]+\.(?:ts|tsx|mts|cts|go|py|rs|js|jsx|mjs|cjs|c|h|cpp|cc|cxx|hpp|hh|hxx|java|cs|rb|rake|php|swift|kt|kts|zig|lua|sh|bash)\b/gi
+      ) ?? []
+    ).map((f) => f.toLowerCase());
 
     const fused = fuseRankingsRRF(lists, limit * 2, 60, weights);
     const ppr = this.computePersonalizedPageRank(fused, 8, 0.35);
+    const wantsNonProd = queryWantsNonProd(tokenizeForSearch(query));
 
     return fused
       .map((item) => {
         let score = item.score * (1 + 0.35 * (ppr.get(item.id) ?? 0));
-        if (mentionedFiles.length > 0) {
-          const sym = this.symbols.get(item.id);
-          if (sym) {
+        const sym = this.symbols.get(item.id);
+        if (sym) {
+          if (mentionedFiles.length > 0) {
             const fLower = sym.file.toLowerCase();
             if (mentionedFiles.some((mf) => fLower === mf || fLower.endsWith("/" + mf))) {
               score *= 1.45;
             }
+          }
+          if (!wantsNonProd && (this.backend.isTestFile(sym.file) || NON_PROD_DIR_RE.test(sym.file))) {
+            score *= 0.6;
           }
         }
         return { id: item.id, score };
@@ -639,6 +666,7 @@ export class SymbolIndex {
     }
 
     const wantsConstructor = terms.includes("constructor") || terms.includes("init");
+    const wantsNonProd = queryWantsNonProd(terms);
 
     for (const [id, score] of scores) {
       const sym = this.symbols.get(id);
@@ -653,6 +681,9 @@ export class SymbolIndex {
       if (sym.kind === "test") mult *= 0.6;
       else if (sym.kind === "const" && !sym.exported && this.backend.isTestFile(sym.file)) {
         mult *= 0.3;
+      }
+      if (!wantsNonProd && (this.backend.isTestFile(sym.file) || NON_PROD_DIR_RE.test(sym.file))) {
+        mult *= 0.55;
       }
       if (!wantsConstructor && (sym.name.endsWith(".constructor") || sym.name.endsWith(".__init__"))) {
         mult *= 0.55;

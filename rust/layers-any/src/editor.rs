@@ -4,7 +4,7 @@ use crate::util::{
     to_posix_rel, SourceMap,
 };
 use crate::workspace::{
-    find_first_syntax_error, is_import_node, parse_tree, UniversalWorkspace,
+    collect_syntax_errors, find_first_syntax_error, is_import_node, parse_tree, UniversalWorkspace,
 };
 use rayon::prelude::*;
 use serde::Serialize;
@@ -65,6 +65,7 @@ pub struct RenameResult {
     pub file_hashes: Option<HashMap<String, String>>,
 }
 
+#[allow(dead_code)]
 pub fn validate_syntax(abs_path: &str, content: &str) -> SyntaxCheckResult {
     let Some(lang) = LangId::from_path(abs_path) else {
         return SyntaxCheckResult {
@@ -92,6 +93,94 @@ pub fn validate_syntax(abs_path: &str, content: &str) -> SyntaxCheckResult {
             line: Some(line),
             message: Some(message),
         },
+    }
+}
+
+/// Workspace-aware syntax validation: rejects any syntax error in clean files, and for
+/// files that already had pre-existing Tree-sitter parse quirks (e.g. C/C++/C# `#if`
+/// preprocessor directives or Bash idioms), rejects only if the edit introduces new errors.
+pub fn validate_syntax_in_workspace(
+    ws: &UniversalWorkspace,
+    abs_path: &str,
+    content: &str,
+) -> SyntaxCheckResult {
+    let Some(lang) = LangId::from_path(abs_path) else {
+        return SyntaxCheckResult {
+            ok: true,
+            line: None,
+            message: None,
+        };
+    };
+    let Some(new_tree) = parse_tree(lang, content) else {
+        return SyntaxCheckResult {
+            ok: true,
+            line: None,
+            message: None,
+        };
+    };
+    if !new_tree.root_node().has_error() {
+        return SyntaxCheckResult {
+            ok: true,
+            line: None,
+            message: None,
+        };
+    }
+
+    let new_smap = SourceMap::new(content);
+    let new_errors = collect_syntax_errors(&new_tree, &new_smap, content);
+    if new_errors.is_empty() {
+        return SyntaxCheckResult {
+            ok: true,
+            line: None,
+            message: None,
+        };
+    }
+
+    let real = canonicalize_best_effort(&PathBuf::from(abs_path));
+    let rel_p = to_posix_rel(&ws.root_dir, &real);
+    if let Some(old_fe) = ws.files.get(&rel_p) {
+        if old_fe.syntax_error.is_some() {
+            if let Some(old_tree) = parse_tree(lang, &old_fe.content) {
+                let old_errors = collect_syntax_errors(&old_tree, &old_fe.smap, &old_fe.content);
+                if !old_errors.is_empty() {
+                    let mut old_counts: HashMap<String, usize> = HashMap::new();
+                    for (_, msg) in &old_errors {
+                        *old_counts.entry(msg.clone()).or_insert(0) += 1;
+                    }
+                    let mut novel_error: Option<(usize, String)> = None;
+                    for (line, msg) in &new_errors {
+                        if let Some(c) = old_counts.get_mut(msg) {
+                            if *c > 0 {
+                                *c -= 1;
+                                continue;
+                            }
+                        }
+                        novel_error = Some((*line, msg.clone()));
+                        break;
+                    }
+                    if novel_error.is_none() {
+                        return SyntaxCheckResult {
+                            ok: true,
+                            line: None,
+                            message: None,
+                        };
+                    }
+                    let (line, message) = novel_error.unwrap_or_else(|| new_errors[0].clone());
+                    return SyntaxCheckResult {
+                        ok: false,
+                        line: Some(line),
+                        message: Some(message),
+                    };
+                }
+            }
+        }
+    }
+
+    let (line, message) = new_errors[0].clone();
+    SyntaxCheckResult {
+        ok: false,
+        line: Some(line),
+        message: Some(message),
     }
 }
 
@@ -839,6 +928,72 @@ mod tests {
         assert_eq!(ws.get_symbol("App.kt::MyService").unwrap().kind, "class");
         assert_eq!(ws.get_symbol("App.swift::MyView").unwrap().kind, "class");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn differential_syntax_validation_allows_clean_edits_and_rejects_new_errors() {
+        let dir = make_temp_dir("diff_syntax");
+        let orig = "public abstract partial class JToken : IJEnumerable<JToken>\n#if HAVE_ICLONEABLE\n    , ICloneable\n#endif\n{\n    public static bool DeepEquals(int a, int b) {\n        return a == b;\n    }\n}\n";
+        let fpath = dir.join("JToken.cs");
+        fs::write(&fpath, orig).unwrap();
+
+        let ws = UniversalWorkspace::new(
+            dir.to_str().unwrap(),
+            [LangId::CSharp].into_iter().collect(),
+        );
+        let good_edit = orig.replace("return a == b;", "// check\n        return a == b;");
+        let ok_res = validate_syntax_in_workspace(&ws, fpath.to_str().unwrap(), &good_edit);
+        assert!(ok_res.ok, "Valid edit should pass differential syntax check: {:?}", ok_res.message);
+
+        let bad_edit = orig.replace("return a == b;", "return a == ;;; {{{");
+        let bad_res = validate_syntax_in_workspace(&ws, fpath.to_str().unwrap(), &bad_edit);
+        assert!(!bad_res.ok, "New syntax error must still be rejected");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn js_commonjs_and_kotlin_nested_class_and_rename() {
+        let dir = make_temp_dir("js_kt");
+        let js_src = "const router = require('router');\nconst app = module.exports = {};\napp.use = function use(fn) { return fn; };\nRouter.prototype.handle = function handle(req) { return req; };\n";
+        fs::write(dir.join("application.js"), js_src).unwrap();
+
+        let kt_src = "class HttpUrl {\n  fun newBuilder(): Builder = Builder()\n  class Builder {\n    fun parse(input: String): Builder = this\n  }\n}\nfun make(u: HttpUrl) = u.newBuilder()\n";
+        fs::write(dir.join("HttpUrl.kt"), kt_src).unwrap();
+
+        let ws = UniversalWorkspace::new(
+            dir.to_str().unwrap(),
+            [LangId::JavaScript, LangId::Kotlin].into_iter().collect(),
+        );
+
+        let js_syms = &ws.files["application.js"].symbols;
+        assert!(
+            js_syms.iter().any(|s| s.name == "app.use" && s.kind == "method"),
+            "Expected app.use method, got: {:?}",
+            js_syms.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+        assert!(
+            js_syms.iter().any(|s| s.name == "Router.handle" && s.kind == "method"),
+            "Expected Router.handle method"
+        );
+        assert!(
+            !js_syms.iter().any(|s| s.name == "router"),
+            "require() should be treated as import, not symbol"
+        );
+
+        let kt_syms = &ws.files["HttpUrl.kt"].symbols;
+        assert!(
+            kt_syms.iter().any(|s| s.id == "HttpUrl.kt::HttpUrl.Builder.parse"),
+            "Expected qualified nested class method ID, got: {:?}",
+            kt_syms.iter().map(|s| &s.id).collect::<Vec<_>>()
+        );
+        let ren = compute_rename(&ws, "HttpUrl.kt::HttpUrl.newBuilder", "toBuilder");
+        assert!(ren.ok);
+        assert!(
+            ren.total_locations >= 2,
+            "Expected Kotlin rename to find >=2 locations, got {}",
+            ren.total_locations
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

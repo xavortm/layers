@@ -1,6 +1,6 @@
 use crate::util::{
-    canonicalize_best_effort, collapse_ws, is_ignored_dir, is_test_file, short_sha, to_posix_rel,
-    SourceMap, MAX_FILE_BYTES,
+    canonicalize_best_effort, collapse_ws, is_ignored_dir, is_test_file, safe_slice_prefix,
+    short_sha, to_posix_rel, SourceMap, MAX_FILE_BYTES,
 };
 use rayon::prelude::*;
 use rustpython_parser::{
@@ -707,17 +707,37 @@ impl PythonWorkspace {
             }
         }
         if !import_lines.is_empty() {
-            if import_lines.len() > 12 {
-                let code_tokens = extract_ident_tokens(&sym.code);
-                let filtered: Vec<String> = import_lines
-                    .iter()
-                    .filter(|il| code_tokens.iter().any(|tok| il.contains(tok.as_str())))
-                    .cloned()
+            const MAX_SCOPE_IMPORTS: usize = 8;
+            const PY_NOISE: &[&str] = &[
+                "from", "import", "as", "self", "cls", "str", "int", "float", "bool", "dict",
+                "list", "set", "tuple", "type", "None", "True", "False", "return", "def", "class",
+                "annotations", "__future__",
+            ];
+            if import_lines.len() > 6 {
+                let code_tokens: HashSet<String> = extract_ident_tokens(&sym.code)
+                    .into_iter()
+                    .filter(|tok| !PY_NOISE.contains(&tok.as_str()))
                     .collect();
+                let mut filtered: Vec<String> = Vec::new();
+                for il in &import_lines {
+                    let il_tokens = extract_ident_tokens(il);
+                    // Whole-token match (never substring match like `"t"` inside `"import"`)
+                    let matched = il_tokens.iter().any(|tok| {
+                        !PY_NOISE.contains(&tok.as_str())
+                            && (tok.len() >= 2 || il.ends_with(&format!(" as {}", tok)))
+                            && code_tokens.contains(tok)
+                    });
+                    if matched {
+                        filtered.push(il.clone());
+                        if filtered.len() >= MAX_SCOPE_IMPORTS {
+                            break;
+                        }
+                    }
+                }
                 if !filtered.is_empty() {
                     import_lines = filtered;
                 } else {
-                    import_lines.truncate(10);
+                    import_lines.truncate(4);
                 }
             }
             blocks.push(import_lines.join("\n"));
@@ -729,13 +749,26 @@ impl PythonWorkspace {
                 if let Some(&(top_idx, None)) = fe.sym_stmt_idx.get(parent_id) {
                     if let Stmt::ClassDef(cd) = &suite[top_idx] {
                         let mut cls_lines = vec![format!("{}:", parent_sym.signature)];
+                        let mut attr_count = 0usize;
                         for item in &cd.body {
                             match item {
                                 Stmt::AnnAssign(aa) => {
-                                    if matches!(aa.target.as_ref(), Expr::Name(_)) {
+                                    if matches!(aa.target.as_ref(), Expr::Name(_)) && attr_count < 8 {
                                         let r = aa.range();
                                         let slice = fe.content[r.start().to_usize()..r.end().to_usize()].trim();
-                                        cls_lines.push(format!("    {}", slice));
+                                        let compact = if slice.contains('\n') || slice.len() > 100 {
+                                            if let Some(eq_pos) = slice.find('=') {
+                                                let lhs = slice[..eq_pos].split_whitespace().collect::<Vec<_>>().join(" ");
+                                                format!("{} = ...", lhs)
+                                            } else {
+                                                let first = slice.lines().next().unwrap_or(slice);
+                                                format!("{}...", safe_slice_prefix(first, 0, 90))
+                                            }
+                                        } else {
+                                            slice.to_string()
+                                        };
+                                        cls_lines.push(format!("    {}", compact));
+                                        attr_count += 1;
                                     }
                                 }
                                 Stmt::FunctionDef(fd) if fd.name.as_str() == "__init__" => {

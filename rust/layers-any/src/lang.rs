@@ -91,14 +91,22 @@ impl LangId {
     }
 
     pub fn is_test_file(self, rel_path: &str) -> bool {
+        let lower = rel_path.to_ascii_lowercase();
+        if lower.starts_with("tests/")
+            || lower.starts_with("test/")
+            || lower.contains("/tests/")
+            || lower.contains("/test/")
+            || lower.contains("/__tests__/")
+            || lower.contains(".tests/")
+            || lower.contains("/jvmtest/")
+            || lower.contains("/commontest/")
+            || lower.contains("/androidtest/")
+        {
+            return true;
+        }
         let base = rel_path.rsplit('/').next().unwrap_or(rel_path);
         match self {
-            Self::Rust => {
-                rel_path.starts_with("tests/")
-                    || rel_path.contains("/tests/")
-                    || base.ends_with("_test.rs")
-                    || base.starts_with("test_")
-            }
+            Self::Rust => base.ends_with("_test.rs") || base.starts_with("test_"),
             Self::JavaScript => {
                 base.ends_with(".test.js")
                     || base.ends_with(".spec.js")
@@ -245,7 +253,7 @@ pub const ALL_SPECS: &[LangSpec] = &[
         attr_kinds: &["attribute"],
         comment_kinds: &["comment", "multiline_comment"],
         string_kinds: &["line_string_literal", "multi_line_string_literal"],
-        ident_kinds: &["simple_identifier", "type_identifier"],
+        ident_kinds: &["identifier", "simple_identifier", "type_identifier"],
         type_ident_kinds: &["type_identifier"],
     },
     LangSpec {
@@ -257,7 +265,7 @@ pub const ALL_SPECS: &[LangSpec] = &[
         attr_kinds: &["annotation"],
         comment_kinds: &["line_comment", "multiline_comment"],
         string_kinds: &["string_literal", "character_literal"],
-        ident_kinds: &["simple_identifier", "type_identifier"],
+        ident_kinds: &["identifier", "simple_identifier", "type_identifier"],
         type_ident_kinds: &["type_identifier"],
     },
     LangSpec {
