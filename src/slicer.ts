@@ -4,6 +4,9 @@ import { LanguageBackend } from "./backend.js";
 import { GitCouplingIndex } from "./git-coupling.js";
 import { SymbolIndex } from "./indexer.js";
 import {
+  BatchExpandResponse,
+  BatchExpandResultItem,
+  BatchSubExpandRequest,
   CallerSummaryItem,
   CoChangedItem,
   ContractSliceItem,
@@ -12,6 +15,7 @@ import {
   ExemplarSiteItem,
   ExpandRequest,
   IndexedSymbol,
+  SingleExpandMode,
   SkeletonSliceItem,
   SliceRequest,
   SliceResponse,
@@ -1199,8 +1203,263 @@ export class Slicer {
   }
 
   async expand(req: ExpandRequest): Promise<unknown> {
+    if (req.mode === "batch") {
+      return this.expandBatch(req);
+    }
+    return this.expandSingle(req, new Map());
+  }
+
+  private async expandBatch(req: ExpandRequest): Promise<BatchExpandResponse | { error: string }> {
+    const requests = req.requests;
+    if (!Array.isArray(requests) || requests.length === 0) {
+      return { error: "requests array is required for mode='batch'" };
+    }
+    if (requests.length > 6) {
+      return { error: `mode='batch' supports at most 6 sub-requests (received ${requests.length})` };
+    }
+
+    const MAX_BATCH_BYTES = 8500;
+    const seenScopeByFile = new Map<string, { blocks: Set<string>; imports: Set<string> }>();
+    const seenBodyIds = new Set<string>();
+    const seenTypeIds = new Set<string>();
+    const seenContractIds = new Set<string>();
+    const seenRawKeys = new Set<string>();
+
+    const results: BatchExpandResultItem[] = [];
+    let usedBytes = 0;
+    let dedupedItems = 0;
+    let batchTruncated = false;
+
+    for (let i = 0; i < requests.length; i++) {
+      const sub = requests[i];
+      if (!sub || typeof sub !== "object" || !sub.mode) {
+        results.push({ index: i, mode: "body", data: { error: "sub-request missing mode" } });
+        continue;
+      }
+      if ((sub.mode as string) === "batch") {
+        results.push({ index: i, mode: "body", data: { error: "nested mode='batch' is not supported" } });
+        continue;
+      }
+
+      const mode = sub.mode as SingleExpandMode;
+      const label = buildBatchSubLabel(sub);
+
+      let effectiveSub: BatchSubExpandRequest = sub;
+      if (mode === "body" && Array.isArray(sub.ids)) {
+        const novelIds: string[] = [];
+        for (const id of sub.ids) {
+          if (seenBodyIds.has(id)) dedupedItems++;
+          else {
+            seenBodyIds.add(id);
+            novelIds.push(id);
+          }
+        }
+        if (novelIds.length === 0) {
+          results.push({ index: i, mode, label, data: { items: [], deduped: true } });
+          continue;
+        }
+        effectiveSub = { ...sub, ids: novelIds };
+      } else if (mode === "types" && Array.isArray(sub.ids)) {
+        const novelIds: string[] = [];
+        for (const id of sub.ids) {
+          if (seenBodyIds.has(id) || seenTypeIds.has(id)) dedupedItems++;
+          else {
+            seenTypeIds.add(id);
+            novelIds.push(id);
+          }
+        }
+        if (novelIds.length === 0) {
+          results.push({ index: i, mode, label, data: { items: [], deduped: true } });
+          continue;
+        }
+        effectiveSub = { ...sub, ids: novelIds };
+      } else if (mode === "contract" && Array.isArray(sub.ids)) {
+        const novelIds: string[] = [];
+        for (const id of sub.ids) {
+          if (seenBodyIds.has(id) || seenContractIds.has(id)) dedupedItems++;
+          else {
+            seenContractIds.add(id);
+            novelIds.push(id);
+          }
+        }
+        if (novelIds.length === 0) {
+          results.push({ index: i, mode, label, data: { items: [], deduped: true } });
+          continue;
+        }
+        effectiveSub = { ...sub, ids: novelIds };
+      } else if (mode === "raw" && sub.file && sub.range) {
+        const key = `${sub.file}:${sub.range[0]}-${sub.range[1]}`;
+        if (seenRawKeys.has(key)) {
+          dedupedItems++;
+          results.push({ index: i, mode, label, data: { deduped: true, file: sub.file, range: sub.range } });
+          continue;
+        }
+        seenRawKeys.add(key);
+      }
+
+      const remaining = MAX_BATCH_BYTES - usedBytes;
+      if (remaining < 240) {
+        batchTruncated = true;
+        results.push({
+          index: i,
+          mode,
+          label,
+          truncated: true,
+          data: { omitted: true, reason: "8.8KB inline batch cap reached; expand separately" },
+        });
+        continue;
+      }
+
+      let data = await this.expandSingle(effectiveSub, seenScopeByFile);
+      let estBytes = estimateBatchSubBytes(mode, data) + 48;
+      let itemTruncated = false;
+
+      if (estBytes > remaining) {
+        const fitted = this.fitBatchSubResult(mode, data, remaining - 48);
+        data = fitted.data;
+        itemTruncated = fitted.truncated;
+        if (itemTruncated) batchTruncated = true;
+        estBytes = estimateBatchSubBytes(mode, data) + 48;
+      }
+
+      usedBytes += estBytes;
+      results.push({ index: i, mode, label, data, truncated: itemTruncated || undefined });
+    }
+
+    return {
+      mode: "batch",
+      results,
+      deduped_items: dedupedItems > 0 ? dedupedItems : undefined,
+      truncated: batchTruncated || undefined,
+    };
+  }
+
+  private fitBatchSubResult(
+    mode: SingleExpandMode,
+    data: unknown,
+    budgetBytes: number
+  ): { data: unknown; truncated: boolean } {
+    if (!data || typeof data !== "object") return { data, truncated: false };
+    const obj = data as Record<string, unknown>;
+
+    if (mode === "body" && Array.isArray(obj.items)) {
+      const items = obj.items as EditableSliceItem[];
+      const fitted: EditableSliceItem[] = [];
+      let used = 0;
+      let truncated = false;
+      for (const it of items) {
+        let cur = it;
+        let cost = cur.code.length + (cur.enclosing_scope?.length ?? 0) + 90;
+        if (used + cost > budgetBytes) {
+          const lineCount = cur.lines[1] - cur.lines[0] + 1;
+          if (lineCount > 90) {
+            const commentPrefix = this.backend.getLineCommentPrefix(cur.file);
+            cur = {
+              ...cur,
+              code: foldLargeSymbolCode(cur.code, cur.lines[0], cur.id, cur.file, [], commentPrefix),
+            };
+            cost = cur.code.length + (cur.enclosing_scope?.length ?? 0) + 90;
+          }
+        }
+        if (used + cost <= budgetBytes || (fitted.length === 0 && budgetBytes >= 300)) {
+          if (used + cost > budgetBytes) {
+            const maxCode = Math.max(200, budgetBytes - used - (cur.enclosing_scope?.length ?? 0) - 120);
+            cur = {
+              ...cur,
+              code: cur.code.slice(0, maxCode) + "\n// ... (truncated to fit 8.8KB batch cap)",
+            };
+            truncated = true;
+          }
+          fitted.push(cur);
+          used += cur.code.length + (cur.enclosing_scope?.length ?? 0) + 90;
+        } else {
+          truncated = true;
+        }
+      }
+      return { data: { ...obj, items: fitted }, truncated };
+    }
+
+    if (mode === "raw" && typeof obj.content === "string") {
+      const maxContent = Math.max(200, budgetBytes - 100);
+      if (obj.content.length > maxContent) {
+        const lines = obj.content.split("\n");
+        const kept: string[] = [];
+        let len = 0;
+        for (const l of lines) {
+          if (len + l.length + 1 > maxContent && kept.length > 0) break;
+          kept.push(l);
+          len += l.length + 1;
+        }
+        const range = (obj.range as [number, number] | undefined) ?? [1, 1];
+        return {
+          data: {
+            ...obj,
+            range: [range[0], range[0] + kept.length - 1],
+            content: kept.join("\n") + "\n... (truncated to fit 8.8KB batch cap)",
+          },
+          truncated: true,
+        };
+      }
+    }
+
+    if (mode === "types" && Array.isArray(obj.items)) {
+      const items = obj.items as Array<{ id: string; code: string; sha: string }>;
+      const fitted: Array<{ id: string; code: string; sha: string }> = [];
+      let used = 0;
+      let truncated = false;
+      for (const it of items) {
+        const cost = it.code.length + 50;
+        if (used + cost <= budgetBytes || fitted.length === 0) {
+          if (used + cost > budgetBytes) {
+            const maxCode = Math.max(200, budgetBytes - used - 90);
+            fitted.push({
+              ...it,
+              code: it.code.slice(0, maxCode) + "\n// ... (truncated to fit 8.8KB batch cap)",
+            });
+            truncated = true;
+            break;
+          }
+          fitted.push(it);
+          used += cost;
+        } else {
+          truncated = true;
+        }
+      }
+      return { data: { ...obj, items: fitted }, truncated };
+    }
+
+    if (mode === "grep" && Array.isArray(obj.matches)) {
+      const matches = obj.matches as Array<Record<string, unknown>>;
+      const kept: Array<Record<string, unknown>> = [];
+      let used = 0;
+      let truncated = Boolean(obj.truncated);
+      for (const m of matches) {
+        const cost =
+          String(m.text ?? "").length +
+          String(m.file ?? "").length +
+          (Array.isArray(m.before) ? (m.before as string[]).reduce((a, s) => a + s.length + 8, 0) : 0) +
+          (Array.isArray(m.after) ? (m.after as string[]).reduce((a, s) => a + s.length + 8, 0) : 0) +
+          40;
+        if (used + cost <= budgetBytes || kept.length === 0) {
+          kept.push(m);
+          used += cost;
+        } else {
+          truncated = true;
+          break;
+        }
+      }
+      return { data: { ...obj, matches: kept, truncated }, truncated };
+    }
+
+    return { data, truncated: false };
+  }
+
+  private async expandSingle(
+    req: ExpandRequest | BatchSubExpandRequest,
+    seenScopeByFile: Map<string, { blocks: Set<string>; imports: Set<string> }>
+  ): Promise<unknown> {
     if (req.mode === "outline") {
-      return this.buildOutline(req);
+      return this.buildOutline(req as ExpandRequest);
     }
 
     if (req.mode === "raw") {
@@ -1263,9 +1522,7 @@ export class Slicer {
         .filter((s): s is IndexedSymbol => !!s);
       const omitSet = new Set(syms.map((s) => s.id));
       const rawItems = await Promise.all(syms.map((s) => this.toEditableItem(s, omitSet)));
-      // Deduplicate enclosing_scope across items from the same file right at the source
-      // so both compact and JSON consumers avoid N× repeated imports/class headers.
-      const seenScopeByFile = new Map<string, { blocks: Set<string>; imports: Set<string> }>();
+      // Deduplicate enclosing_scope across items from the same file (and across batch sub-requests)
       let items = rawItems.map((it) => {
         if (!it.enclosing_scope) return it;
         let state = seenScopeByFile.get(it.file);
@@ -1773,6 +2030,56 @@ export class Slicer {
 
     return { query, matches, truncated };
   }
+}
+
+function buildBatchSubLabel(sub: BatchSubExpandRequest): string | undefined {
+  if (sub.file) return sub.file;
+  if (sub.query) return `"${sub.query}"`;
+  if (sub.ids && sub.ids.length > 0) {
+    return sub.ids.length === 1 ? sub.ids[0] : `${sub.ids[0]} (+${sub.ids.length - 1})`;
+  }
+  if (sub.from && sub.to) return `${sub.from} -> ${sub.to}`;
+  return undefined;
+}
+
+function estimateBatchSubBytes(mode: SingleExpandMode, data: unknown): number {
+  if (!data || typeof data !== "object") return 32;
+  const obj = data as Record<string, unknown>;
+  if (typeof obj.error === "string") return obj.error.length + 16;
+  if (mode === "body" && Array.isArray(obj.items)) {
+    return (obj.items as EditableSliceItem[]).reduce(
+      (acc, it) => acc + Buffer.byteLength(it.code, "utf8") + Buffer.byteLength(it.enclosing_scope ?? "", "utf8") + 90,
+      0
+    );
+  }
+  if (mode === "types" && Array.isArray(obj.items)) {
+    return (obj.items as Array<{ id: string; code: string }>).reduce(
+      (acc, it) => acc + Buffer.byteLength(it.code, "utf8") + it.id.length + 30,
+      0
+    );
+  }
+  if (mode === "contract" && Array.isArray(obj.items)) {
+    return (obj.items as Array<{ id: string; signature: string }>).reduce(
+      (acc, it) => acc + it.id.length + it.signature.length + 6,
+      0
+    );
+  }
+  if (mode === "raw" && typeof obj.content === "string") {
+    return Buffer.byteLength(obj.content, "utf8") + 70;
+  }
+  if (mode === "grep" && Array.isArray(obj.matches)) {
+    return (obj.matches as Array<Record<string, unknown>>).reduce(
+      (acc, m) =>
+        acc +
+        String(m.text ?? "").length +
+        String(m.file ?? "").length +
+        (Array.isArray(m.before) ? (m.before as string[]).reduce((a, s) => a + s.length + 8, 0) : 0) +
+        (Array.isArray(m.after) ? (m.after as string[]).reduce((a, s) => a + s.length + 8, 0) : 0) +
+        40,
+      0
+    );
+  }
+  return Buffer.byteLength(JSON.stringify(data), "utf8");
 }
 
 function compactEnclosingScope(scope: string): string {

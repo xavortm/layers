@@ -79,8 +79,14 @@ const TOOLS = [
       properties: {
         mode: {
           type: "string",
-          enum: ["body", "contract", "types", "callers", "raw", "grep", "path", "outline"],
-          description: "body=source, contract=sigs, types=defs, callers=refs, raw=lines, grep=search, path=call chain, outline=AST",
+          enum: ["body", "contract", "types", "callers", "raw", "grep", "path", "outline", "batch"],
+          description: "body=source, contract=sigs, types=defs, callers=refs, raw=lines, grep=search, path=call chain, outline=AST, batch=up to 6 sub-expands in 1 call",
+        },
+        requests: {
+          type: "array",
+          maxItems: 6,
+          description: "Sub-expand requests for mode='batch' (each with mode + its params, max 6)",
+          items: { type: "object", required: ["mode"] },
         },
         ids: {
           type: "array",
@@ -277,7 +283,7 @@ const WEDGE_TOOLS = [
   },
   {
     name: "layers_expand",
-    description: "Drill-down: body, contract, types, callers, raw lines, grep, path, or outline.",
+    description: "Drill-down: body, contract, types, callers, raw lines, grep, path, outline, or batch (<=6).",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
@@ -285,7 +291,13 @@ const WEDGE_TOOLS = [
       properties: {
         mode: {
           type: "string",
-          enum: ["body", "contract", "types", "callers", "raw", "grep", "path", "outline"],
+          enum: ["body", "contract", "types", "callers", "raw", "grep", "path", "outline", "batch"],
+        },
+        requests: {
+          type: "array",
+          maxItems: 6,
+          items: { type: "object", required: ["mode"] },
+          description: "Sub-requests (batch)",
         },
         ids: { type: "array", items: { type: "string" } },
         file: { type: "string" },

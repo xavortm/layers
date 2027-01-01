@@ -517,6 +517,51 @@ export function formatCompactExpand(mode: string, data: unknown): string {
   const obj = (data ?? {}) as Record<string, unknown>;
   if (typeof obj.error === "string") return `ERROR: ${obj.error}`;
 
+  if (mode === "batch") {
+    const results =
+      (obj.results as
+        | Array<{
+            index: number;
+            mode: string;
+            label?: string;
+            data: unknown;
+            truncated?: boolean;
+          }>
+        | undefined) ?? [];
+    if (results.length === 0) return "(empty batch)";
+    const sections: string[] = [];
+    for (const r of results) {
+      const rObj = (r.data ?? {}) as Record<string, unknown>;
+      if (rObj.omitted) {
+        sections.push(`=== [${r.index + 1}] ${r.mode}${r.label ? ` (${r.label})` : ""} ===\n(omitted: 8.8KB cap)`);
+        continue;
+      }
+      if (rObj.deduped) {
+        sections.push(`=== [${r.index + 1}] ${r.mode}${r.label ? ` (${r.label})` : ""} ===\n(deduped)`);
+        continue;
+      }
+      const body = formatCompactExpand(r.mode, r.data);
+      sections.push(`=== [${r.index + 1}] ${r.mode} ===\n${body}`);
+    }
+    let combined = sections.join("\n\n");
+    const MAX_INLINE_BYTES = 8750;
+    if (Buffer.byteLength(combined, "utf8") > MAX_INLINE_BYTES) {
+      const notice = "\n... (truncated at 8.8KB inline cap)";
+      const targetBytes = MAX_INLINE_BYTES - Buffer.byteLength(notice, "utf8");
+      const lines = combined.split("\n");
+      const kept: string[] = [];
+      let bytes = 0;
+      for (const l of lines) {
+        const lb = Buffer.byteLength(l, "utf8") + 1;
+        if (bytes + lb > targetBytes && kept.length > 0) break;
+        kept.push(l);
+        bytes += lb;
+      }
+      combined = kept.join("\n") + notice;
+    }
+    return combined;
+  }
+
   if (mode === "body") {
     const items = (obj.items as EditableSliceItem[] | undefined) ?? [];
     if (items.length === 0) return "(no symbols found)";

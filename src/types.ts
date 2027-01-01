@@ -120,9 +120,50 @@ export interface SliceResponse {
   co_changed?: CoChangedItem[];
 }
 
+export type SingleExpandMode =
+  | "body"
+  | "contract"
+  | "types"
+  | "callers"
+  | "raw"
+  | "grep"
+  | "path"
+  | "outline";
+
+export interface BatchSubExpandRequest {
+  mode: SingleExpandMode;
+  ids?: string[];
+  file?: string;
+  range?: [number, number];
+  query?: string;
+  glob?: string;
+  context?: number;
+  from?: string;
+  to?: string;
+  max_depth?: number;
+  limit?: number;
+  offset?: number;
+}
+
+export interface BatchExpandResultItem {
+  index: number;
+  mode: SingleExpandMode;
+  label?: string;
+  data: unknown;
+  truncated?: boolean;
+}
+
+export interface BatchExpandResponse {
+  mode: "batch";
+  results: BatchExpandResultItem[];
+  deduped_items?: number;
+  truncated?: boolean;
+}
+
 export interface ExpandRequest {
   ids?: string[];
-  mode: "body" | "contract" | "types" | "callers" | "raw" | "grep" | "path" | "outline";
+  mode: SingleExpandMode | "batch";
+  requests?: BatchSubExpandRequest[];
   file?: string;
   range?: [number, number];
   query?: string;
