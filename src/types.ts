@@ -90,6 +90,19 @@ export interface TestFileHint {
   file: string;
   total_lines: number;
   hint: string;
+  tail_snippet?: string;
+}
+
+export interface ExemplarSiteItem {
+  file: string;
+  line: number;
+  symbol?: string;
+  snippet: string;
+}
+
+export interface ExemplarFootprintItem {
+  exemplar: string;
+  sites: ExemplarSiteItem[];
 }
 
 export interface SliceResponse {
@@ -103,6 +116,7 @@ export interface SliceResponse {
   tests: EditableSliceItem[];
   test_files?: TestFileHint[];
   callers: CallerSummaryItem[];
+  edit_footprint?: ExemplarFootprintItem[];
   co_changed?: CoChangedItem[];
 }
 
