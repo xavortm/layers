@@ -327,21 +327,35 @@ export function formatCompactSlice(s: SliceResponse): string {
     out.push("\n## SKELETONS (expand members via mode='body')");
     for (const sk of s.skeletons) {
       out.push(`--- ${sk.id} | L${sk.lines[0]}-${sk.lines[1]} ---`);
-      out.push(sk.skeleton);
+      out.push(compactTypeCode(sk.skeleton));
     }
   }
 
   if (s.types.length > 0) {
     out.push("\n## TYPES");
     for (const t of s.types) {
-      out.push(`--- ${t.id} ---\n${t.code}`);
+      out.push(`--- ${t.id} ---\n${compactTypeCode(t.code)}`);
     }
   }
 
   if (s.callees.length > 0) {
-    out.push("\n## CALLEES (contracts)");
+    out.push("\n## CALLEES");
+    const byFile = new Map<string, Array<{ sym: string; sig: string }>>();
     for (const c of s.callees) {
-      out.push(`${c.id}: ${c.signature}`);
+      const [file, sym] = splitSymId(c.id);
+      const key = file || "";
+      let arr = byFile.get(key);
+      if (!arr) {
+        arr = [];
+        byFile.set(key, arr);
+      }
+      arr.push({ sym: sym || c.id, sig: compactCalleeSignature(c.signature) });
+    }
+    for (const [file, entries] of byFile) {
+      if (file) out.push(`@ ${file}`);
+      for (const e of entries) {
+        out.push(`${e.sym}: ${e.sig}`);
+      }
     }
   }
 
@@ -414,6 +428,65 @@ export function formatCompactSlice(s: SliceResponse): string {
   return out.join("\n");
 }
 
+function splitSymId(id: string): [string, string] {
+  const idx = id.indexOf("::");
+  return idx >= 0 ? [id.slice(0, idx), id.slice(idx + 2)] : ["", id];
+}
+
+function compactTypeCode(code: string): string {
+  const lines = code.split("\n");
+  const out: string[] = [];
+  let inBlockComment = false;
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (inBlockComment) {
+      if (trimmed.includes("*/")) inBlockComment = false;
+      continue;
+    }
+    if (trimmed.startsWith("/*")) {
+      if (!trimmed.includes("*/")) inBlockComment = true;
+      continue;
+    }
+    if (trimmed.startsWith("//") && !trimmed.includes("expand([")) {
+      continue;
+    }
+    out.push(raw.trimEnd());
+  }
+  return out.length > 0 ? out.join("\n") : code;
+}
+
+function compactCalleeSignature(sig: string): string {
+  // Strip leading JSDoc / block comments and standalone line comments, keep trailing /* L...; expand ... */ hint
+  const lines = sig.split("\n");
+  const kept: string[] = [];
+  let inBlockComment = false;
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (inBlockComment) {
+      if (trimmed.includes("*/")) {
+        inBlockComment = false;
+        const after = trimmed.slice(trimmed.indexOf("*/") + 2).trim();
+        if (after) kept.push(after);
+      }
+      continue;
+    }
+    if (trimmed.startsWith("/**") || (trimmed.startsWith("/*") && !trimmed.includes("expand "))) {
+      if (!trimmed.includes("*/")) {
+        inBlockComment = true;
+      } else {
+        const after = trimmed.slice(trimmed.indexOf("*/") + 2).trim();
+        if (after) kept.push(after);
+      }
+      continue;
+    }
+    if (trimmed.startsWith("//")) continue;
+    kept.push(trimmed);
+  }
+  return (kept.length > 0 ? kept.join(" ") : sig).replace(/\s+/g, " ").trim();
+}
+
 function appendEditableItems(out: string[], items: EditableSliceItem[]): void {
   const shownScopeStateByFile = new Map<
     string,
@@ -433,7 +506,7 @@ function appendEditableItems(out: string[], items: EditableSliceItem[]): void {
         state.imports
       );
       if (novel.length > 0) {
-        out.push(`/* scope (${item.file}) */\n${novel}`);
+        out.push(`/* scope */\n${novel}`);
       }
     }
     out.push(item.code);
