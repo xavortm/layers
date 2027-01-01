@@ -30,6 +30,39 @@ export function fullSha(text: string): string {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+const BUILD_STAMP_FILES = [
+  "daemon.js",
+  "slicer.js",
+  "editor.js",
+  "indexer.js",
+  "router.js",
+  "ts-backend.js",
+  "go-backend.js",
+  "py-backend.js",
+  "universal-backend.js",
+  "layers-go",
+  "layers-py",
+  "layers-any",
+];
+
+/**
+ * Computes a lightweight build stamp from mtime/size of compiled dist artifacts
+ * so clients automatically restart stale daemons after `npm run build`.
+ */
+export function getBuildStamp(distDir: string): string {
+  const parts: string[] = [];
+  for (const name of BUILD_STAMP_FILES) {
+    const p = path.join(distDir, name);
+    try {
+      const st = fs.statSync(p);
+      parts.push(`${name}:${Math.trunc(st.mtimeMs)}:${st.size}`);
+    } catch {
+      // Optional binary not built yet
+    }
+  }
+  return parts.length > 0 ? shortSha(parts.join("|")) : "dev";
+}
+
 export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }

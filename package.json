@@ -1,7 +1,7 @@
 {
   "name": "layers",
   "version": "0.1.0",
-  "description": "Hot TypeScript daemon (layersd) + scoped working slices + AST-addressed JSON edit engine for LLM coding",
+  "description": "Hot 16-language daemon (layersd) + scoped working slices + AST-addressed edit engine for LLM coding",
   "type": "module",
   "bin": {
     "layers": "./dist/cli.js",

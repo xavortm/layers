@@ -10,7 +10,6 @@ import {
   EditableSliceItem,
   ExpandRequest,
   IndexedSymbol,
-  ReadSymbolRequest,
   SkeletonSliceItem,
   SliceRequest,
   SliceResponse,
@@ -691,46 +690,7 @@ export class Slicer {
     return { error: `Unknown expand mode: ${req.mode}` };
   }
 
-  readSymbol(req: ReadSymbolRequest): unknown {
-    if (req.ids && req.ids.length > 0) {
-      return {
-        items: req.ids
-          .map((id) => this.index.getSymbol(id))
-          .filter((s): s is IndexedSymbol => !!s)
-          .map((s) => ({
-            id: s.id,
-            kind: s.kind,
-            file: s.file,
-            lines: [s.startLine, s.endLine],
-            sha: s.sha,
-            code: s.code,
-          })),
-      };
-    }
-    if (req.query) {
-      const hits = this.index.searchBM25(req.query, req.limit ?? 10);
-      return {
-        matches: hits.map((h) => {
-          const s = this.index.getSymbol(h.id)!;
-          return {
-            id: s.id,
-            kind: s.kind,
-            file: s.file,
-            lines: [s.startLine, s.endLine],
-            signature: s.signature,
-          };
-        }),
-      };
-    }
-    return {
-      symbols: this.index.getAllSymbols().map((s) => ({
-        id: s.id,
-        kind: s.kind,
-        file: s.file,
-        lines: [s.startLine, s.endLine],
-      })),
-    };
-  }
+  
 
   async toEditableItem(
     sym: IndexedSymbol,

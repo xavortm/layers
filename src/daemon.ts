@@ -2,6 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { Editor } from "./editor.js";
 import { GitCouplingIndex } from "./git-coupling.js";
 import { SymbolIndex } from "./indexer.js";
@@ -11,12 +12,13 @@ import {
   ApplyEditsRequest,
   ExpandRequest,
   PROTOCOL_VERSION,
-  ReadSymbolRequest,
   RefactorRequest,
   SliceRequest,
   UndoRequest,
 } from "./types.js";
-import { AsyncMutex, canonicalRoot, fullSha, WORKSPACE_IGNORED_DIRS } from "./util.js";
+import { AsyncMutex, canonicalRoot, fullSha, getBuildStamp, WORKSPACE_IGNORED_DIRS } from "./util.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 
@@ -52,6 +54,7 @@ export class LayersDaemon {
   private idleTimer?: NodeJS.Timeout;
   private idleMs: number;
   private startedAt = Date.now();
+  private buildStamp = getBuildStamp(__dirname);
   private readyPromise: Promise<void>;
 
   constructor(rootDir: string, idleMs = Number(process.env.LAYERS_IDLE_MS ?? 30 * 60 * 1000)) {
@@ -239,6 +242,7 @@ export class LayersDaemon {
         return sendJson(200, {
           ok: true,
           protocolVersion: PROTOCOL_VERSION,
+          buildStamp: this.buildStamp,
           language: this.host.language,
           languages: this.host.languages,
           pid: process.pid,
@@ -275,13 +279,6 @@ export class LayersDaemon {
       if (req.method === "POST" && url === "/expand") {
         const result = await this.mutex.run(async () =>
           this.slicer.expand(payload as ExpandRequest)
-        );
-        return sendJson(200, result);
-      }
-
-      if (req.method === "POST" && url === "/read-symbol") {
-        const result = await this.mutex.run(async () =>
-          this.slicer.readSymbol(payload as ReadSymbolRequest)
         );
         return sendJson(200, result);
       }

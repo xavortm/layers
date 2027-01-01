@@ -194,9 +194,3 @@ export interface UndoResponse {
   restored_files: string[];
   conflicts?: string[];
 }
-
-export interface ReadSymbolRequest {
-  ids?: string[];
-  query?: string;
-  limit?: number;
-}

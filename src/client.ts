@@ -12,11 +12,14 @@ import {
   SliceResponse,
   UndoResponse,
 } from "./types.js";
-import { canonicalRoot, deduplicateScopeBlocks } from "./util.js";
+import { canonicalRoot, deduplicateScopeBlocks, getBuildStamp } from "./util.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const inFlightEnsure = new Map<string, Promise<string>>();
-const verifiedDaemons = new Map<string, { socketPath: string; lastTouchedAt: number }>();
+const verifiedDaemons = new Map<
+  string,
+  { socketPath: string; lastTouchedAt: number; buildStamp: string }
+>();
 const keepAliveAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 16 });
 const REGISTRY_TOUCH_INTERVAL_MS = 30_000;
 const parsedMaxDaemons = Number(process.env.LAYERS_MAX_DAEMONS ?? 3);
@@ -199,16 +202,21 @@ export async function requestDaemonWithAutoStart(
   timeoutMs = 90_000
 ): Promise<{ status: number; data: unknown }> {
   const key = canonicalRoot(rootDir);
+  const currentStamp = getBuildStamp(__dirname);
   const cached = verifiedDaemons.get(key);
-  if (cached) {
+  if (cached && cached.buildStamp !== currentStamp) {
+    verifiedDaemons.delete(key);
+  }
+  const activeCached = verifiedDaemons.get(key);
+  if (activeCached) {
     const now = Date.now();
-    if (now - cached.lastTouchedAt >= REGISTRY_TOUCH_INTERVAL_MS) {
-      cached.lastTouchedAt = now;
+    if (now - activeCached.lastTouchedAt >= REGISTRY_TOUCH_INTERVAL_MS) {
+      activeCached.lastTouchedAt = now;
       const paths = getDaemonPaths(key);
-      void touchAndEnforceLruCap(paths.stateDir, cached.socketPath, key).catch(() => {});
+      void touchAndEnforceLruCap(paths.stateDir, activeCached.socketPath, key).catch(() => {});
     }
     try {
-      return await requestDaemon(cached.socketPath, method, urlPath, body, timeoutMs);
+      return await requestDaemon(activeCached.socketPath, method, urlPath, body, timeoutMs);
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
       if (
@@ -230,12 +238,25 @@ export async function requestDaemonWithAutoStart(
 
 async function ensureDaemonInner(rootDir: string): Promise<string> {
   const paths = getDaemonPaths(rootDir);
+  const currentStamp = getBuildStamp(__dirname);
   if (fs.existsSync(paths.socketPath)) {
     try {
       const health = await requestDaemon(paths.socketPath, "GET", "/health", undefined, 2000);
-      const data = health.data as { ok?: boolean; protocolVersion?: number };
-      if (data.ok && data.protocolVersion === PROTOCOL_VERSION) {
-        verifiedDaemons.set(rootDir, { socketPath: paths.socketPath, lastTouchedAt: Date.now() });
+      const data = health.data as {
+        ok?: boolean;
+        protocolVersion?: number;
+        buildStamp?: string;
+      };
+      if (
+        data.ok &&
+        data.protocolVersion === PROTOCOL_VERSION &&
+        data.buildStamp === currentStamp
+      ) {
+        verifiedDaemons.set(rootDir, {
+          socketPath: paths.socketPath,
+          lastTouchedAt: Date.now(),
+          buildStamp: currentStamp,
+        });
         void touchAndEnforceLruCap(paths.stateDir, paths.socketPath, rootDir).catch(() => {});
         return paths.socketPath;
       }
@@ -264,9 +285,21 @@ async function ensureDaemonInner(rootDir: string): Promise<string> {
     if (fs.existsSync(paths.socketPath)) {
       try {
         const health = await requestDaemon(paths.socketPath, "GET", "/health", undefined, 2000);
-        const data = health.data as { ok?: boolean; protocolVersion?: number };
-        if (data.ok && data.protocolVersion === PROTOCOL_VERSION) {
-          verifiedDaemons.set(rootDir, { socketPath: paths.socketPath, lastTouchedAt: Date.now() });
+        const data = health.data as {
+          ok?: boolean;
+          protocolVersion?: number;
+          buildStamp?: string;
+        };
+        if (
+          data.ok &&
+          data.protocolVersion === PROTOCOL_VERSION &&
+          data.buildStamp === currentStamp
+        ) {
+          verifiedDaemons.set(rootDir, {
+            socketPath: paths.socketPath,
+            lastTouchedAt: Date.now(),
+            buildStamp: currentStamp,
+          });
           void touchAndEnforceLruCap(paths.stateDir, paths.socketPath, rootDir).catch(() => {});
           return paths.socketPath;
         }

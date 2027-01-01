@@ -193,16 +193,6 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (cmd === "read-symbol") {
-    const body = jsonInput ?? {
-      ids: Array.isArray(flags.id) ? flags.id : undefined,
-      query: typeof flags.query === "string" ? flags.query : undefined,
-      limit: typeof flags.limit === "string" ? Number(flags.limit) : undefined,
-    };
-    outputAndExit(await requestDaemon(socketPath, "POST", "/read-symbol", body));
-    return;
-  }
-
   if (cmd === "apply") {
     if (!jsonInput) {
       throw new Error("layers apply requires JSON payload via --json or stdin");
