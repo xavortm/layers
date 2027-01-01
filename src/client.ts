@@ -350,6 +350,9 @@ export function formatCompactSlice(s: SliceResponse): string {
     if (s.test_files && s.test_files.length > 0) {
       for (const tf of s.test_files) {
         out.push(`test_file: ${tf.file} (${tf.total_lines}L; ${tf.hint})`);
+        if (tf.tail_snippet) {
+          out.push(`/* tail (${tf.file}) */\n${tf.tail_snippet}`);
+        }
       }
     }
     const shownTestScopeByFile = new Map<
@@ -382,6 +385,17 @@ export function formatCompactSlice(s: SliceResponse): string {
     for (const c of s.callers) {
       const sample = c.sample.map((x) => `${x.id}@L${x.line}`).join(", ");
       out.push(`${c.id} (${c.callers_count}): ${sample}${c.truncated ? " ..." : ""}`);
+    }
+  }
+
+  if (s.edit_footprint && s.edit_footprint.length > 0) {
+    out.push("\n## EDIT FOOTPRINT (cross-file sites)");
+    for (const fp of s.edit_footprint) {
+      out.push(`like ${fp.exemplar}:`);
+      for (const st of fp.sites) {
+        out.push(`${st.file}:${st.line}${st.symbol ? ` [${st.symbol}]` : ""}`);
+        out.push(st.snippet);
+      }
     }
   }
 

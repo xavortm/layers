@@ -8,6 +8,8 @@ import {
   CoChangedItem,
   ContractSliceItem,
   EditableSliceItem,
+  ExemplarFootprintItem,
+  ExemplarSiteItem,
   ExpandRequest,
   IndexedSymbol,
   SkeletonSliceItem,
@@ -545,6 +547,64 @@ export class Slicer {
     }
     usedTokens += tier5Used;
 
+    // Tier 5b: Cross-File Exemplar Footprint Projection ("Edit-Site Radar")
+    // For high-specificity seed/editable symbols with 2-14 cross-file references,
+    // surface 1 verbatim ±1-line call site per distinct external file so the agent
+    // sees every cross-file touchpoint in Turn 1 without extra grep/caller turns.
+    const editFootprint: ExemplarFootprintItem[] = [];
+    let footprintTokens = 0;
+    const footprintBudget = 280;
+    const footprintCandidates: Array<{ id: string; callers: Array<{ id?: string; file: string; line: number }>; files: number }> = [];
+    const seenCand = new Set<string>();
+    for (const id of [...seedIds, ...Array.from(editableSet)]) {
+      if (seenCand.has(id)) continue;
+      seenCand.add(id);
+      const sym = this.index.getSymbol(id);
+      if (!sym || sym.kind === "test" || this.backend.isTestFile(sym.file)) continue;
+      const merged = (await this.getMergedCallers(id)).filter((r) => {
+        if (r.file === sym.file) return false;
+        if (r.id && editableSet.has(r.id)) return false;
+        if (r.id && this.index.getSymbol(r.id)?.kind === "test") return false;
+        if (this.backend.isTestFile(r.file)) return false;
+        return true;
+      });
+      const distinctFiles = new Set(merged.map((m) => m.file));
+      if (distinctFiles.size >= 2 && merged.length <= 18) {
+        footprintCandidates.push({ id, callers: merged, files: distinctFiles.size });
+      }
+    }
+    footprintCandidates.sort((a, b) => b.files - a.files || a.callers.length - b.callers.length);
+    for (const cand of footprintCandidates.slice(0, 2)) {
+      const sites: ExemplarSiteItem[] = [];
+      const seenSiteFiles = new Set<string>();
+      for (const c of cand.callers) {
+        if (seenSiteFiles.has(c.file) || sites.length >= 4) continue;
+        const abs = toAbsPath(this.backend.rootDir, c.file);
+        let text = this.backend.getFileText(abs);
+        if (text === undefined && fs.existsSync(abs)) {
+          try { text = fs.readFileSync(abs, "utf8"); } catch { continue; }
+        }
+        if (!text) continue;
+        const lines = text.split("\n");
+        const idx = Math.max(0, Math.min(lines.length - 1, c.line - 1));
+        const lo = Math.max(0, idx - 1);
+        const hi = Math.min(lines.length - 1, idx + 1);
+        const snippet = lines
+          .slice(lo, hi + 1)
+          .map((l, k) => `${lo + k === idx ? ">" : " "} ${lo + k + 1}| ${l.trimEnd().slice(0, 140)}`)
+          .join("\n");
+        const cost = estimateTokens(snippet) + 12;
+        if (footprintTokens + cost > footprintBudget) break;
+        footprintTokens += cost;
+        seenSiteFiles.add(c.file);
+        sites.push({ file: c.file, line: c.line, symbol: c.id, snippet });
+      }
+      if (sites.length > 0) {
+        editFootprint.push({ exemplar: cand.id, sites });
+      }
+    }
+    usedTokens += footprintTokens;
+
     // Optional Git co-change hints
     const coChanged: CoChangedItem[] = [];
     if (this.gitCoupling?.isReady()) {
@@ -570,6 +630,7 @@ export class Slicer {
       tests,
       test_files: testFiles.length > 0 ? testFiles : undefined,
       callers,
+      edit_footprint: editFootprint.length > 0 ? editFootprint : undefined,
       co_changed: coChanged.length > 0 ? coChanged : undefined,
     };
   }
@@ -596,10 +657,16 @@ export class Slicer {
         const totalLines = text ? text.split("\n").length : ed.lines[1];
         if (testMod) {
           const tailStart = Math.max(testMod.startLine, testMod.endLine - 40);
+          const snippetStart = Math.max(testMod.startLine, testMod.endLine - 10);
+          const tailSnippet =
+            hints.length === 0 && text
+              ? text.split("\n").slice(snippetStart - 1, testMod.endLine).join("\n")
+              : undefined;
           hints.push({
             file: ed.file,
             total_lines: totalLines,
             hint: `inline ${testMod.id} L${testMod.startLine}-${testMod.endLine} (${inlineTests.length} tests, tail: L${tailStart}-${testMod.endLine})`,
+            tail_snippet: tailSnippet,
           });
         } else {
           const minL = Math.min(...inlineTests.map((t) => t.startLine));
@@ -670,12 +737,18 @@ export class Slicer {
         }
       }
       if (!text) continue;
-      const totalLines = text.split("\n").length;
+      const fileLines = text.split("\n");
+      const totalLines = fileLines.length;
       const tailStart = Math.max(1, totalLines - 40);
+      const tailSnippet =
+        hints.length === 0
+          ? fileLines.slice(Math.max(0, totalLines - 10), totalLines).join("\n")
+          : undefined;
       hints.push({
         file: rel,
         total_lines: totalLines,
         hint: `tail: L${tailStart}-${totalLines}`,
+        tail_snippet: tailSnippet,
       });
       seenFiles.add(rel);
     }
