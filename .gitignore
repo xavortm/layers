@@ -9,6 +9,7 @@ benchmarks/worktrees/
 benchmarks/worktrees-large/
 benchmarks/worktrees-go/
 benchmarks/worktrees-go-4k/
+benchmarks/worktrees-langs/
 benchmarks/oss/
 *.log
 *.pyc

@@ -1,0 +1,631 @@
+{
+  "generated_at": "2027-01-01T16:58:26.113Z",
+  "model": "Gemini Hydrogen (Medium)",
+  "protocol": "Isolated side-by-side No-MCP vs layers MCP (neutral prompt, zero pre-prompting)",
+  "results": [
+    {
+      "lang": "typescript",
+      "label": "TypeScript",
+      "backend": "dedicated",
+      "repo": "colinhacks/zod",
+      "file": "src/types.ts",
+      "fileLoc": 5477,
+      "noMcp": {
+        "id": "40138940-9985-4167-88be-6e81b29ef6a9",
+        "turns": 7,
+        "toolCalls": 10,
+        "layersMcpCalls": 0,
+        "uncachedInputTokens": 35679,
+        "cacheReadTokens": 128764,
+        "totalInputTokens": 164443,
+        "outputTokens": 3576,
+        "durationSec": 34,
+        "diffStat": null
+      },
+      "mcp": {
+        "id": "ea6e2071-b03b-4560-b641-8902f535c6e2",
+        "turns": 7,
+        "toolCalls": 11,
+        "layersMcpCalls": 8,
+        "uncachedInputTokens": 30151,
+        "cacheReadTokens": 113650,
+        "totalInputTokens": 143801,
+        "outputTokens": 5112,
+        "durationSec": 29,
+        "diffStat": null
+      },
+      "delta": {
+        "totalInputPct": -12.6,
+        "uncachedInputPct": -15.5,
+        "turnsPct": 0,
+        "toolCallsPct": 10,
+        "durationPct": -14.7
+      }
+    },
+    {
+      "lang": "go",
+      "label": "Go",
+      "backend": "dedicated",
+      "repo": "valyala/fasthttp",
+      "file": "header.go",
+      "fileLoc": 5507,
+      "noMcp": {
+        "id": "7dcba2dc-c2fd-40f5-b5a4-ab5aa2bf0d37",
+        "turns": 22,
+        "toolCalls": 26,
+        "layersMcpCalls": 0,
+        "uncachedInputTokens": 71282,
+        "cacheReadTokens": 335065,
+        "totalInputTokens": 406347,
+        "outputTokens": 12401,
+        "durationSec": 75,
+        "diffStat": "2 files changed, 182 insertions(+)"
+      },
+      "mcp": {
+        "id": "74ccf528-14bc-436f-b46d-25bdc7ecd7db",
+        "turns": 21,
+        "toolCalls": 28,
+        "layersMcpCalls": 23,
+        "uncachedInputTokens": 100664,
+        "cacheReadTokens": 530889,
+        "totalInputTokens": 631553,
+        "outputTokens": 17399,
+        "durationSec": 97,
+        "diffStat": "2 files changed, 248 insertions(+)"
+      },
+      "delta": {
+        "totalInputPct": 55.4,
+        "uncachedInputPct": 41.2,
+        "turnsPct": -4.5,
+        "toolCallsPct": 7.7,
+        "durationPct": 29.3
+      }
+    },
+    {
+      "lang": "python",
+      "label": "Python",
+      "backend": "dedicated",
+      "repo": "pallets/flask",
+      "file": "src/flask/app.py",
+      "fileLoc": 1687,
+      "noMcp": {
+        "id": "8ff15e70-3d76-4968-83ea-beaf8c846f2d",
+        "turns": 12,
+        "toolCalls": 11,
+        "layersMcpCalls": 0,
+        "uncachedInputTokens": 36919,
+        "cacheReadTokens": 98878,
+        "totalInputTokens": 135797,
+        "outputTokens": 2908,
+        "durationSec": 24,
+        "diffStat": "1 file changed, 18 insertions(+)"
+      },
+      "mcp": {
+        "id": "387ed98a-e9fd-4592-a098-765a59e862ca",
+        "turns": 11,
+        "toolCalls": 14,
+        "layersMcpCalls": 12,
+        "uncachedInputTokens": 36190,
+        "cacheReadTokens": 133351,
+        "totalInputTokens": 169541,
+        "outputTokens": 3599,
+        "durationSec": 23,
+        "diffStat": "1 file changed, 17 insertions(+)"
+      },
+      "delta": {
+        "totalInputPct": 24.8,
+        "uncachedInputPct": -2,
+        "turnsPct": -8.3,
+        "toolCallsPct": 27.3,
+        "durationPct": -4.2
+      }
+    },
+    {
+      "lang": "rust",
+      "label": "Rust",
+      "backend": "tree-sitter",
+      "repo": "BurntSushi/ripgrep",
+      "file": "crates/core/flags/defs.rs",
+      "fileLoc": 8154,
+      "noMcp": {
+        "id": "f56c6df5-9bc2-485e-ab09-dc37bde08502",
+        "turns": 11,
+        "toolCalls": 12,
+        "layersMcpCalls": 0,
+        "uncachedInputTokens": 37221,
+        "cacheReadTokens": 145245,
+        "totalInputTokens": 182466,
+        "outputTokens": 3634,
+        "durationSec": 25,
+        "diffStat": "1 file changed, 12 insertions(+)"
+      },
+      "mcp": {
+        "id": "e339d29e-3bf6-427b-96d7-3ea602cf9d34",
+        "turns": 9,
+        "toolCalls": 15,
+        "layersMcpCalls": 13,
+        "uncachedInputTokens": 34147,
+        "cacheReadTokens": 112950,
+        "totalInputTokens": 147097,
+        "outputTokens": 3856,
+        "durationSec": 28,
+        "diffStat": "1 file changed, 13 insertions(+)"
+      },
+      "delta": {
+        "totalInputPct": -19.4,
+        "uncachedInputPct": -8.3,
+        "turnsPct": -18.2,
+        "toolCallsPct": 25,
+        "durationPct": 12
+      }
+    },
+    {
+      "lang": "javascript",
+      "label": "JavaScript",
+      "backend": "tree-sitter",
+      "repo": "expressjs/express",
+      "file": "lib/application.js",
+      "fileLoc": 640,
+      "noMcp": {
+        "id": "141c58ca-c135-439b-9bc0-1e88eb88151a",
+        "turns": 8,
+        "toolCalls": 7,
+        "layersMcpCalls": 0,
+        "uncachedInputTokens": 25567,
+        "cacheReadTokens": 52235,
+        "totalInputTokens": 77802,
+        "outputTokens": 1977,
+        "durationSec": 16,
+        "diffStat": "1 file changed, 19 insertions(+)"
+      },
+      "mcp": {
+        "id": "ede8f3e4-238b-4b54-8ac9-471a512d3dda",
+        "turns": 8,
+        "toolCalls": 9,
+        "layersMcpCalls": 7,
+        "uncachedInputTokens": 28734,
+        "cacheReadTokens": 70541,
+        "totalInputTokens": 99275,
+        "outputTokens": 2533,
+        "durationSec": 19,
+        "diffStat": "1 file changed, 19 insertions(+)"
+      },
+      "delta": {
+        "totalInputPct": 27.6,
+        "uncachedInputPct": 12.4,
+        "turnsPct": 0,
+        "toolCallsPct": 28.6,
+        "durationPct": 18.8
+      }
+    },
+    {
+      "lang": "c",
+      "label": "C",
+      "backend": "tree-sitter",
+      "repo": "libuv/libuv",
+      "file": "src/unix/core.c",
+      "fileLoc": 2210,
+      "noMcp": {
+        "id": "1857707f-a061-4edf-8d26-1017838f1c2b",
+        "turns": 6,
+        "toolCalls": 7,
+        "layersMcpCalls": 0,
+        "uncachedInputTokens": 20606,
+        "cacheReadTokens": 35901,
+        "totalInputTokens": 56507,
+        "outputTokens": 1509,
+        "durationSec": 10,
+        "diffStat": "2 files changed, 6 insertions(+)"
+      },
+      "mcp": {
+        "id": "6d457232-daf4-4279-90e3-a43722713ac3",
+        "turns": 9,
+        "toolCalls": 11,
+        "layersMcpCalls": 4,
+        "uncachedInputTokens": 30724,
+        "cacheReadTokens": 88838,
+        "totalInputTokens": 119562,
+        "outputTokens": 3189,
+        "durationSec": 24,
+        "diffStat": "2 files changed, 6 insertions(+)"
+      },
+      "delta": {
+        "totalInputPct": 111.6,
+        "uncachedInputPct": 49.1,
+        "turnsPct": 50,
+        "toolCallsPct": 57.1,
+        "durationPct": 140
+      }
+    },
+    {
+      "lang": "cpp",
+      "label": "C++",
+      "backend": "tree-sitter",
+      "repo": "nlohmann/json",
+      "file": "include/nlohmann/json.hpp",
+      "fileLoc": 8839,
+      "noMcp": {
+        "id": "5de8ef0a-dc40-4f35-9180-4bdf0e08c6c3",
+        "turns": 7,
+        "toolCalls": 6,
+        "layersMcpCalls": 0,
+        "uncachedInputTokens": 23498,
+        "cacheReadTokens": 46078,
+        "totalInputTokens": 69576,
+        "outputTokens": 1970,
+        "durationSec": 13,
+        "diffStat": "1 file changed, 8 insertions(+)"
+      },
+      "mcp": {
+        "id": "3a04464a-8020-414f-923a-bb0d1c6330e5",
+        "turns": 10,
+        "toolCalls": 14,
+        "layersMcpCalls": 8,
+        "uncachedInputTokens": 33470,
+        "cacheReadTokens": 99907,
+        "totalInputTokens": 133377,
+        "outputTokens": 3657,
+        "durationSec": 24,
+        "diffStat": "1 file changed, 7 insertions(+)"
+      },
+      "delta": {
+        "totalInputPct": 91.7,
+        "uncachedInputPct": 42.4,
+        "turnsPct": 42.9,
+        "toolCallsPct": 133.3,
+        "durationPct": 84.6
+      }
+    },
+    {
+      "lang": "java",
+      "label": "Java",
+      "backend": "tree-sitter",
+      "repo": "google/gson",
+      "file": "Gson.java",
+      "fileLoc": 1289,
+      "noMcp": {
+        "id": "ac2ecf49-0250-47d0-a19e-ea945596a4a4",
+        "turns": 14,
+        "toolCalls": 13,
+        "layersMcpCalls": 0,
+        "uncachedInputTokens": 43970,
+        "cacheReadTokens": 156191,
+        "totalInputTokens": 200161,
+        "outputTokens": 3378,
+        "durationSec": 26,
+        "diffStat": "2 files changed, 43 insertions(+)"
+      },
+      "mcp": {
+        "id": "4fae65e1-dff9-475d-8215-a9b47998efb8",
+        "turns": 12,
+        "toolCalls": 13,
+        "layersMcpCalls": 9,
+        "uncachedInputTokens": 38814,
+        "cacheReadTokens": 151478,
+        "totalInputTokens": 190292,
+        "outputTokens": 3405,
+        "durationSec": 25,
+        "diffStat": "1 file changed, 15 insertions(+)"
+      },
+      "delta": {
+        "totalInputPct": -4.9,
+        "uncachedInputPct": -11.7,
+        "turnsPct": -14.3,
+        "toolCallsPct": 0,
+        "durationPct": -3.8
+      }
+    },
+    {
+      "lang": "csharp",
+      "label": "C#",
+      "backend": "tree-sitter",
+      "repo": "JamesNK/Newtonsoft.Json",
+      "file": "JToken.cs",
+      "fileLoc": 2863,
+      "noMcp": {
+        "id": "b30d59b5-0e74-4549-b98f-75365f2da448",
+        "turns": 11,
+        "toolCalls": 11,
+        "layersMcpCalls": 0,
+        "uncachedInputTokens": 41779,
+        "cacheReadTokens": 75179,
+        "totalInputTokens": 116958,
+        "outputTokens": 2426,
+        "durationSec": 20,
+        "diffStat": "1 file changed, 12 insertions(+)"
+      },
+      "mcp": {
+        "id": "bcc316bd-0855-412f-b4f4-67cc60e2e780",
+        "turns": 12,
+        "toolCalls": 14,
+        "layersMcpCalls": 5,
+        "uncachedInputTokens": 35689,
+        "cacheReadTokens": 127174,
+        "totalInputTokens": 162863,
+        "outputTokens": 3926,
+        "durationSec": 26,
+        "diffStat": "1 file changed, 12 insertions(+)"
+      },
+      "delta": {
+        "totalInputPct": 39.2,
+        "uncachedInputPct": -14.6,
+        "turnsPct": 9.1,
+        "toolCallsPct": 27.3,
+        "durationPct": 30
+      }
+    },
+    {
+      "lang": "ruby",
+      "label": "Ruby",
+      "backend": "tree-sitter",
+      "repo": "sinatra/sinatra",
+      "file": "lib/sinatra/base.rb",
+      "fileLoc": 2171,
+      "noMcp": {
+        "id": "5566ddbc-d882-47d5-900a-02099b6d68d0",
+        "turns": 11,
+        "toolCalls": 13,
+        "layersMcpCalls": 0,
+        "uncachedInputTokens": 34223,
+        "cacheReadTokens": 88717,
+        "totalInputTokens": 122940,
+        "outputTokens": 2972,
+        "durationSec": 26,
+        "diffStat": "1 file changed, 4 insertions(+)"
+      },
+      "mcp": {
+        "id": "3f2823dd-2394-493a-98bf-c6fc371199a3",
+        "turns": 20,
+        "toolCalls": 22,
+        "layersMcpCalls": 16,
+        "uncachedInputTokens": 58366,
+        "cacheReadTokens": 267098,
+        "totalInputTokens": 325464,
+        "outputTokens": 5345,
+        "durationSec": 41,
+        "diffStat": "1 file changed, 8 insertions(+)"
+      },
+      "delta": {
+        "totalInputPct": 164.7,
+        "uncachedInputPct": 70.5,
+        "turnsPct": 81.8,
+        "toolCallsPct": 69.2,
+        "durationPct": 57.7
+      }
+    },
+    {
+      "lang": "php",
+      "label": "PHP",
+      "backend": "tree-sitter",
+      "repo": "Seldaek/monolog",
+      "file": "src/Monolog/Logger.php",
+      "fileLoc": 827,
+      "noMcp": {
+        "id": "0369b6c4-85b1-425e-bca7-69d7d972fa41",
+        "turns": 17,
+        "toolCalls": 17,
+        "layersMcpCalls": 0,
+        "uncachedInputTokens": 48920,
+        "cacheReadTokens": 156280,
+        "totalInputTokens": 205200,
+        "outputTokens": 3400,
+        "durationSec": 28,
+        "diffStat": "2 files changed, 36 insertions(+)"
+      },
+      "mcp": {
+        "id": "3abf522f-890e-480a-aa7f-bab27d9c5254",
+        "turns": 13,
+        "toolCalls": 15,
+        "layersMcpCalls": 6,
+        "uncachedInputTokens": 40161,
+        "cacheReadTokens": 160389,
+        "totalInputTokens": 200550,
+        "outputTokens": 3930,
+        "durationSec": 25,
+        "diffStat": "2 files changed, 30 insertions(+)"
+      },
+      "delta": {
+        "totalInputPct": -2.3,
+        "uncachedInputPct": -17.9,
+        "turnsPct": -23.5,
+        "toolCallsPct": -11.8,
+        "durationPct": -10.7
+      }
+    },
+    {
+      "lang": "swift",
+      "label": "Swift",
+      "backend": "tree-sitter",
+      "repo": "Alamofire/Alamofire",
+      "file": "Source/Core/Session.swift",
+      "fileLoc": 1441,
+      "noMcp": {
+        "id": "d35524ae-b614-41d9-beec-2ecffa5615c4",
+        "turns": 9,
+        "toolCalls": 8,
+        "layersMcpCalls": 0,
+        "uncachedInputTokens": 30670,
+        "cacheReadTokens": 89460,
+        "totalInputTokens": 120130,
+        "outputTokens": 2670,
+        "durationSec": 39,
+        "diffStat": "1 file changed, 7 insertions(+)"
+      },
+      "mcp": {
+        "id": "ceebe25e-3865-4b1e-b8e0-ac64e6ac14b4",
+        "turns": 12,
+        "toolCalls": 13,
+        "layersMcpCalls": 11,
+        "uncachedInputTokens": 39964,
+        "cacheReadTokens": 134498,
+        "totalInputTokens": 174462,
+        "outputTokens": 3058,
+        "durationSec": 49,
+        "diffStat": "1 file changed, 7 insertions(+)"
+      },
+      "delta": {
+        "totalInputPct": 45.2,
+        "uncachedInputPct": 30.3,
+        "turnsPct": 33.3,
+        "toolCallsPct": 62.5,
+        "durationPct": 25.6
+      }
+    },
+    {
+      "lang": "kotlin",
+      "label": "Kotlin",
+      "backend": "tree-sitter",
+      "repo": "square/okhttp",
+      "file": "HttpUrl.kt",
+      "fileLoc": 1816,
+      "noMcp": {
+        "id": "f63c8be2-885f-4ad9-84af-58481bda687e",
+        "turns": 13,
+        "toolCalls": 12,
+        "layersMcpCalls": 0,
+        "uncachedInputTokens": 40333,
+        "cacheReadTokens": 122880,
+        "totalInputTokens": 163213,
+        "outputTokens": 3346,
+        "durationSec": 33,
+        "diffStat": "2 files changed, 32 insertions(+)"
+      },
+      "mcp": {
+        "id": "7c6a7b26-e756-43f5-b905-e7b31bd7457d",
+        "turns": 13,
+        "toolCalls": 14,
+        "layersMcpCalls": 11,
+        "uncachedInputTokens": 43518,
+        "cacheReadTokens": 180620,
+        "totalInputTokens": 224138,
+        "outputTokens": 3727,
+        "durationSec": 29,
+        "diffStat": "2 files changed, 32 insertions(+)"
+      },
+      "delta": {
+        "totalInputPct": 37.3,
+        "uncachedInputPct": 7.9,
+        "turnsPct": 0,
+        "toolCallsPct": 16.7,
+        "durationPct": -12.1
+      }
+    },
+    {
+      "lang": "zig",
+      "label": "Zig",
+      "backend": "tree-sitter",
+      "repo": "zigtools/zls",
+      "file": "src/analysis.zig",
+      "fileLoc": 7052,
+      "noMcp": {
+        "id": "70928518-5b44-4c1a-9058-f814c279fede",
+        "turns": 12,
+        "toolCalls": 11,
+        "layersMcpCalls": 0,
+        "uncachedInputTokens": 38407,
+        "cacheReadTokens": 110629,
+        "totalInputTokens": 149036,
+        "outputTokens": 4627,
+        "durationSec": 32,
+        "diffStat": "1 file changed, 24 insertions(+)"
+      },
+      "mcp": {
+        "id": "0014e2fd-6171-47d7-862f-b11205296f8b",
+        "turns": 12,
+        "toolCalls": 14,
+        "layersMcpCalls": 11,
+        "uncachedInputTokens": 39370,
+        "cacheReadTokens": 154679,
+        "totalInputTokens": 194049,
+        "outputTokens": 5227,
+        "durationSec": 31,
+        "diffStat": "1 file changed, 24 insertions(+)"
+      },
+      "delta": {
+        "totalInputPct": 30.2,
+        "uncachedInputPct": 2.5,
+        "turnsPct": 0,
+        "toolCallsPct": 27.3,
+        "durationPct": -3.1
+      }
+    },
+    {
+      "lang": "lua",
+      "label": "Lua",
+      "backend": "tree-sitter",
+      "repo": "lunarmodules/Penlight",
+      "file": "lua/pl/xml.lua",
+      "fileLoc": 1185,
+      "noMcp": {
+        "id": "ffda52a5-4307-408e-b53e-a77336beea7c",
+        "turns": 7,
+        "toolCalls": 6,
+        "layersMcpCalls": 0,
+        "uncachedInputTokens": 23738,
+        "cacheReadTokens": 44471,
+        "totalInputTokens": 68209,
+        "outputTokens": 1884,
+        "durationSec": 15,
+        "diffStat": "1 file changed, 13 insertions(+)"
+      },
+      "mcp": {
+        "id": "cb00cc43-9c8b-485b-ba5e-82d6b24102de",
+        "turns": 8,
+        "toolCalls": 9,
+        "layersMcpCalls": 6,
+        "uncachedInputTokens": 27055,
+        "cacheReadTokens": 72179,
+        "totalInputTokens": 99234,
+        "outputTokens": 2595,
+        "durationSec": 16,
+        "diffStat": "1 file changed, 13 insertions(+)"
+      },
+      "delta": {
+        "totalInputPct": 45.5,
+        "uncachedInputPct": 14,
+        "turnsPct": 14.3,
+        "toolCallsPct": 50,
+        "durationPct": 6.7
+      }
+    },
+    {
+      "lang": "bash",
+      "label": "Bash",
+      "backend": "tree-sitter",
+      "repo": "nvm-sh/nvm",
+      "file": "nvm.sh",
+      "fileLoc": 8240,
+      "noMcp": {
+        "id": "480eee0b-4dd5-4272-bda3-37c6dc5b42ce",
+        "turns": 12,
+        "toolCalls": 12,
+        "layersMcpCalls": 0,
+        "uncachedInputTokens": 37549,
+        "cacheReadTokens": 106502,
+        "totalInputTokens": 144051,
+        "outputTokens": 3521,
+        "durationSec": 25,
+        "diffStat": "1 file changed, 10 insertions(+), 1 deletion(-)"
+      },
+      "mcp": {
+        "id": "20754bff-b39e-4d56-9828-87de6fb769f6",
+        "turns": 14,
+        "toolCalls": 18,
+        "layersMcpCalls": 4,
+        "uncachedInputTokens": 44004,
+        "cacheReadTokens": 193939,
+        "totalInputTokens": 237943,
+        "outputTokens": 4822,
+        "durationSec": 32,
+        "diffStat": "1 file changed, 10 insertions(+), 1 deletion(-)"
+      },
+      "delta": {
+        "totalInputPct": 65.2,
+        "uncachedInputPct": 17.2,
+        "turnsPct": 16.7,
+        "toolCallsPct": 50,
+        "durationPct": 28
+      }
+    }
+  ]
+}

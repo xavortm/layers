@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-Generate two minimalist benchmark charts for `layers`
+Generate minimalist benchmark charts for `layers`
 using strictly black, white, grayscale, and Google Blue (#1A73E8).
 
   1. benchmarks/chart-token-savings.png  — Tabular diverging bar chart (wins + honest losses)
   2. benchmarks/chart-multimetric.png    — 3-column multi-metric breakdown on flagship large repos
+  3. benchmarks/chart-languages.png      — All 16 languages: indexing speed, slice latency & token savings
 
 Run:
     uv run --with matplotlib --with numpy benchmarks/generate_chart.py
 """
 
+import json
 from pathlib import Path
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
@@ -17,6 +19,8 @@ from matplotlib.patches import Rectangle
 OUT_DIR = Path(__file__).resolve().parent
 CHART_1 = OUT_DIR / "chart-token-savings.png"
 CHART_2 = OUT_DIR / "chart-multimetric.png"
+CHART_3 = OUT_DIR / "chart-languages.png"
+LANG_METRICS = OUT_DIR / "metrics-languages-mcp.json"
 
 plt.rcParams.update({
     "font.family": "sans-serif",
@@ -261,6 +265,145 @@ def draw_chart_2_multimetric() -> None:
     print(f"Wrote {CHART_2}")
 
 
+def draw_chart_3_languages() -> None:
+    if not LANG_METRICS.exists():
+        print(f"Skipping {CHART_3} ({LANG_METRICS} not found)")
+        return
+
+    data = json.loads(LANG_METRICS.read_text(encoding="utf-8"))
+    results = data.get("results", [])
+    if not results:
+        return
+
+    # Sort best MCP savings (most negative) to largest No-MCP win (most positive)
+    ordered = sorted(results, key=lambda r: r["delta"]["totalInputPct"])
+    wins = [r for r in ordered if r["delta"]["totalInputPct"] < 0]
+    losses = [r for r in ordered if r["delta"]["totalInputPct"] >= 0]
+
+    fig = plt.figure(figsize=(14.5, 9.6), dpi=240, facecolor=WHITE)
+    ax = fig.add_axes([0.0, 0.0, 1.0, 1.0], facecolor=WHITE)
+    ax.set_xlim(0, 100)
+    ax.set_ylim(0, 100)
+    ax.axis("off")
+
+    # Header
+    ax.text(3.0, 96.2, "16-Language End-to-End Benchmark: layers MCP vs. No MCP", fontsize=20.5, fontweight="bold", color=BLACK, va="top")
+    ax.text(
+        3.0, 91.6,
+        "Isolated side-by-side single-file OSS tasks on Gemini Hydrogen (Medium). Negative (blue) = layers MCP saves total input tokens; Positive (black) = No MCP wins.",
+        fontsize=9.6, color=GRAY_MID, va="top",
+    )
+
+    # Column headers
+    hdr_y = 86.2
+    ax.text(3.0, hdr_y, "LANGUAGE & OSS REPO", fontsize=7.8, fontweight="bold", color=GRAY_MID, va="center")
+    ax.text(24.5, hdr_y, "TARGET FILE", fontsize=7.8, fontweight="bold", color=GRAY_MID, va="center")
+    ax.text(39.0, hdr_y, "TURNS", fontsize=7.8, fontweight="bold", color=GRAY_MID, ha="center", va="center")
+    ax.text(47.2, hdr_y, "UNCACHED Δ", fontsize=7.8, fontweight="bold", color=GRAY_MID, ha="right", va="center")
+    ax.text(74.5, hdr_y, "TOTAL INPUT TOKEN DELTA VS. NO MCP", fontsize=7.8, fontweight="bold", color=GRAY_MID, ha="center", va="center")
+    ax.plot([3.0, 97.0], [84.3, 84.3], color=BLACK, linewidth=1.0, zorder=3)
+
+    # Bar coordinate mapping: [-42%, +218%] -> x in [50.0, 96.0]
+    bar_x_min, bar_x_max = 50.0, 96.0
+    pct_min, pct_max = -42.0, 218.0
+
+    def pct_to_x(p: float) -> float:
+        return bar_x_min + (p - pct_min) / (pct_max - pct_min) * (bar_x_max - bar_x_min)
+
+    x0 = pct_to_x(0.0)
+
+    # Vertical gridlines
+    for tick in [-20, 0, 50, 100, 150]:
+        tx = pct_to_x(tick)
+        lw = 1.0 if tick == 0 else 0.6
+        col = BLACK if tick == 0 else GRAY_RULE
+        ax.plot([tx, tx], [7.2, 83.2], color=col, linewidth=lw, zorder=2)
+        lbl = f"{tick:+d}%" if tick != 0 else "0%"
+        ax.text(tx, 5.2, lbl, fontsize=7.8, color=GRAY_MID, ha="center", va="center")
+
+    def fmt_k(n: int) -> str:
+        return f"{n / 1000:.0f}k"
+
+    def draw_row(y: float, r: dict) -> None:
+        no_m = r["noMcp"]
+        mcp = r["mcp"]
+        d_tot = r["delta"]["totalInputPct"]
+        d_unc = r["delta"]["uncachedInputPct"]
+
+        # Col 1: Language + Repo
+        ax.text(3.0, y + 0.85, r["label"], fontsize=9.8, fontweight="bold", color=BLACK, va="center")
+        ax.text(3.0, y - 0.95, r["repo"], fontsize=7.6, color=GRAY_MID, va="center")
+
+        # Col 2: File & LOC
+        ax.text(24.5, y + 0.85, r["file"].split("/")[-1], fontsize=8.4, fontweight="bold", color=BLACK, va="center")
+        ax.text(24.5, y - 0.95, f"{r['fileLoc']:,} lines", fontsize=7.4, color=GRAY_MID, va="center")
+
+        # Col 3: Turns (NoMCP -> MCP)
+        ax.text(39.0, y, f"{no_m['turns']} -> {mcp['turns']}", fontsize=8.2, color=GRAY_DARK, ha="center", va="center")
+
+        # Col 4: Uncached Input Delta
+        unc_col = GOOGLE_BLUE if d_unc < 0 else GRAY_DARK
+        ax.text(47.2, y, f"{d_unc:+.1f}%", fontsize=8.3, fontweight="bold" if d_unc < 0 else "normal", color=unc_col, ha="right", va="center")
+
+        # Col 5: Diverging Total Input Bar
+        bx = pct_to_x(d_tot)
+        bw = bx - x0
+        bcol = GOOGLE_BLUE if d_tot < 0 else BLACK
+        draw_rect(ax, x0, y, bw, 2.0, bcol, zorder=4)
+
+        tok_str = f"{fmt_k(no_m['totalInputTokens'])}->{fmt_k(mcp['totalInputTokens'])}"
+        if d_tot < 0:
+            ax.text(bx - 0.6, y, f"{d_tot:+.1f}%", fontsize=8.4, fontweight="bold", color=GOOGLE_BLUE, ha="right", va="center", zorder=5)
+            ax.text(x0 + 0.8, y, tok_str, fontsize=7.5, color=GRAY_MID, ha="left", va="center", zorder=5)
+        else:
+            ax.text(bx + 0.6, y, f"{d_tot:+.1f}%  ({tok_str})", fontsize=8.1, fontweight="bold", color=BLACK, ha="left", va="center", zorder=5)
+
+    # Section 1: Wins
+    ax.text(
+        3.0, 81.8,
+        f"layers MCP WINS ON TOTAL INPUT  ({len(wins)}/16 languages · {sum(1 for r in results if r['delta']['uncachedInputPct'] < 0)}/16 win on uncached input)",
+        fontsize=7.6, fontweight="bold", color=GOOGLE_BLUE, va="center",
+    )
+
+    win_start_y = 77.6
+    step = 4.18
+    for i, r in enumerate(wins):
+        y = win_start_y - i * step
+        draw_row(y, r)
+        if i < len(wins) - 1:
+            ax.plot([3.0, 48.5], [y - step / 2.0, y - step / 2.0], color=GRAY_RULE, linewidth=0.5, zorder=1)
+
+    # Section divider
+    div_y = win_start_y - (len(wins) - 1) * step - 2.9
+    ax.plot([3.0, 97.0], [div_y, div_y], color=BLACK, linestyle="--", linewidth=0.8, zorder=2.5)
+
+    # Section 2: Losses (No MCP wins)
+    ax.text(
+        3.0, div_y - 2.2,
+        f"NO MCP WINS ON SINGLE-FILE NAMED-PATH EDITS  ({len(losses)}/16 languages — grep + ranged read_file is cheaper than MCP round-trips)",
+        fontsize=7.6, fontweight="bold", color=BLACK, va="center",
+    )
+
+    loss_start_y = div_y - 6.0
+    for i, r in enumerate(losses):
+        y = loss_start_y - i * step
+        draw_row(y, r)
+        if i < len(losses) - 1:
+            ax.plot([3.0, 48.5], [y - step / 2.0, y - step / 2.0], color=GRAY_RULE, linewidth=0.5, zorder=1)
+
+    # Footer
+    ax.text(
+        3.0, 2.0,
+        "Model: Gemini Hydrogen (Medium)  ·  Blue = layers MCP saves tokens, Black = No MCP wins  ·  Data: benchmarks/metrics-languages-mcp.json",
+        fontsize=7.8, color=GRAY_MID, va="center",
+    )
+
+    fig.savefig(CHART_3, dpi=240, facecolor=WHITE)
+    plt.close(fig)
+    print(f"Wrote {CHART_3}")
+
+
 if __name__ == "__main__":
     draw_chart_1_token_savings()
     draw_chart_2_multimetric()
+    draw_chart_3_languages()

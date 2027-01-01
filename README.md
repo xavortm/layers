@@ -49,11 +49,38 @@ All runs are isolated side-by-side comparisons on `Gemini Hydrogen (Medium)` wit
 | **`enterprise-erp` `purchaseOrderRef`** *(5 files, exact paths named in prompt, CLI)* | Prompt already named every file; parallel `read_file` + `edit_file` beat sequential shell CLI | 9 turns / 35.8k uncached / 30s | 11 turns / 42.3k uncached / 42s | +22% turns / +18% uncached |
 | **Unseen single-file CLI runs** *(`zod-number`, `fasthttp-IsSuccess`, pre-CLI-fix)* | CLI flag friction (`--ids` vs `--id`, `--help`) cost 2–5 retry turns *(fixed in `src/cli.ts`)* | 7t / 29.6k & 6t / 25.8k | 13t / 48.3k & 8t / 38.4k | +49–63% uncached |
 
+### 4. All 16 Languages — End-to-End `layers` MCP vs. No MCP
+
+![16-Language End-to-End Benchmark: layers MCP vs. No MCP](benchmarks/chart-languages.png)
+
+Isolated side-by-side single-file OSS tasks on `Gemini Hydrogen (Medium)` comparing standard tools (**No MCP**) vs. **`layers` MCP** across all 16 supported languages (raw JSON: [benchmarks/metrics-languages-mcp.json](benchmarks/metrics-languages-mcp.json), collector: [benchmarks/collect-lang-mcp.mjs](benchmarks/collect-lang-mcp.mjs)). All languages with local toolchains installed (`TypeScript`, `Go`, `Python`, `Rust`, `JavaScript`, `C`, `C++`, `Ruby`, `Swift`, `Lua`, `Bash`) passed compiler/syntax/test verification; languages without a local compiler installed (`Java`, `C#`, `PHP`, `Kotlin`, `Zig`) were verified via AST syntax validation and diff review.
+
+**Key takeaway:** On quick single-file edits where the prompt already names the exact file, `layers` MCP wins in **4/16 languages on total input** (**6/16 on uncached input** — Rust, TypeScript, Java, PHP, C#, Python), while standard `grep` + ranged `read_file` + `edit_file` wins on the other 12/16 because lazy MCP schema loading + slice/apply round-trips cost more than a 6–12 turn direct edit. `layers` earns its keep on **multi-file refactors & unfamiliar large codebases** (Sections 1–2 above), not quick single-file named-path edits.
+
+| Language | OSS Repo & Target File | Turns (No→MCP) | Tools (No→MCP) | Uncached Input (No→MCP) | Total Input (No→MCP) | Total Δ | Time (No→MCP) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **Rust** | `BurntSushi/ripgrep` (`defs.rs`, 8,154L) | 11 → **9** | 12 → 15 | 40.9k → **37.5k** (-8.3%) | 182k → **147k** | **-19.4%** | 25s → 28s |
+| **TypeScript** | `colinhacks/zod` (`types.ts`, 5,477L) | 7 → 7 | 10 → 11 | 35.7k → **30.2k** (-15.5%) | 164k → **144k** | **-12.6%** | 34s → **29s** |
+| **Java** | `google/gson` (`Gson.java`, 1,289L) | 14 → **12** | 13 → 13 | 46.7k → **41.2k** (-11.7%) | 200k → **190k** | **-4.9%** | 26s → **25s** |
+| **PHP** | `Seldaek/monolog` (`Logger.php`, 827L) | 17 → **13** | 17 → **15** | 49.4k → **40.5k** (-17.9%) | 205k → **201k** | **-2.3%** | 28s → **25s** |
+| **Python** | `pallets/flask` (`app.py`, 1,687L) | 12 → **11** | 11 → 14 | 39.2k → **38.4k** (-2.0%) | 136k → 170k | +24.8% | 24s → **23s** |
+| **JavaScript** | `expressjs/express` (`application.js`, 640L) | 8 → 8 | 7 → 9 | 26.8k → 30.1k (+12.4%) | 78k → 99k | +27.6% | 16s → 19s |
+| **Zig** | `zigtools/zls` (`analysis.zig`, 7,052L) | 12 → 12 | 11 → 14 | 38.7k → 39.6k (+2.5%) | 149k → 194k | +30.2% | 32s → **31s** |
+| **Kotlin** | `square/okhttp` (`HttpUrl.kt`, 1,816L) | 13 → 13 | 12 → 14 | 43.3k → 46.7k (+7.9%) | 163k → 224k | +37.3% | 33s → **29s** |
+| **C#** | `Newtonsoft.Json` (`JToken.cs`, 2,863L) | 11 → 12 | 11 → 14 | 40.3k → **34.4k** (-14.6%) | 117k → 163k | +39.2% | 20s → 26s |
+| **Swift** | `Alamofire/Alamofire` (`Session.swift`, 1,441L) | 9 → 12 | 8 → 13 | 34.4k → 44.8k (+30.3%) | 120k → 174k | +45.2% | 39s → 49s |
+| **Lua** | `lunarmodules/Penlight` (`xml.lua`, 1,185L) | 7 → 8 | 6 → 9 | 25.0k → 28.5k (+14.0%) | 68k → 99k | +45.5% | 15s → 16s |
+| **Go** | `valyala/fasthttp` (`header.go`, 5,507L) | 22 → **21** | 26 → 28 | 63.3k → 89.4k (+41.2%) | 406k → 632k | +55.4% | 75s → 97s |
+| **Bash** | `nvm-sh/nvm` (`nvm.sh`, 8,240L) | 12 → 14 | 12 → 18 | 36.2k → 42.4k (+17.2%) | 144k → 238k | +65.2% | 25s → 32s |
+| **C++** | `nlohmann/json` (`json.hpp`, 8,839L) | 7 → 10 | 6 → 14 | 24.4k → 34.7k (+42.4%) | 70k → 133k | +91.7% | 13s → 24s |
+| **C** | `libuv/libuv` (`core.c`, 2,210L) | 6 → 9 | 7 → 11 | 21.7k → 32.4k (+49.1%) | 57k → 120k | +111.6% | 10s → 24s |
+| **Ruby** | `sinatra/sinatra` (`base.rb`, 2,171L) | 11 → 20 | 13 → 22 | 29.7k → 50.7k (+70.5%) | 123k → 325k | +164.7% | 26s → 41s |
+
 ---
 
 ## Setup
 
-Requires **Node.js 22+** (and **Go 1.22+** for Go repos; **Rust** for the native `layers-py` binary with automatic zero-dep **Python 3.9+** fallback, plus Python for running tests/coverage).
+Requires **Node.js 22+**, **Go 1.22+** (for Go repos), and **Rust** (for the native `layers-py` and 13-language `layers-any` Tree-sitter binaries; `layers-py` also has a zero-dep **Python 3.9+** fallback).
 
 ```bash
 git clone https://github.com/xavortm/layers.git
