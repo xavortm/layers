@@ -1,18 +1,22 @@
 # layers
 
-A local **MCP server + hot polyglot language daemon (`layersd`)** supporting **16 languages**: dedicated compiler-grade backends for **TypeScript, Go, and Python**, plus a native Rust Tree-sitter engine for **Rust, JavaScript, C, C++, Java, C#, Ruby, PHP, Swift, Kotlin, Zig, Lua, and Bash**.
+`layers` is a local MCP server that helps AI coding assistants work on large codebases without reading entire files.
 
-Instead of feeding LLMs entire 1,000+ line files, `layers` keeps a resident AST + type-checker daemon per workspace (polyglot-ready) and serves token-budgeted symbol slices (with BM25F + exact/paired identifier search + hub-discounted Personalized PageRank + intra-symbol folding), AST outlines/skeletons, within-symbol targeted patches, auto-imports, incremental typechecks, targeted test runs, and CPU-side multi-file renames.
+Instead of dumping 1,000+ line files into an AI's context window, `layers` runs a fast background service (`layersd`) for your project. It sends the AI only the functions, types, callers, and tests it actually needs, lets it make targeted edits with automatic imports and type-checking, and handles multi-file renames cleanly.
+
+**Supported languages (16):**
+- **Full compiler-grade support** (types, references, incremental checks): TypeScript, Go, Python
+- **Fast syntax-tree support** (via Rust Tree-sitter): Rust, JavaScript, C, C++, Java, C#, Ruby, PHP, Swift, Kotlin, Zig, Lua, Bash
 
 ---
 
-## When to Use `layers` (Honest Guide)
+## When to Use `layers`
 
-| Best Fit (`layers` wins) | Skip It (standard `read_file` / `edit_file` wins) |
+| Good fit (`layers` helps) | Skip it (standard file tools are faster) |
 |---|---|
-| **Large files (500–5,500+ LOC)** where you need to understand & edit symbols without reading huge files | **Small files (<400 LOC)** — reading 2–4 small files in parallel is faster and cheaper |
-| **Multi-file refactors & dependency chasing** (callers, types, implementations, tests across many files) | **Exact file + line already known** for a quick 1–2 file edit via `grep` + ranged `read_file` |
-| **Native MCP mode** (parallel tool calls, zero shell quoting overhead) | **Unsupported languages** (16 languages currently supported) |
+| **Large files (500–5,500+ lines)** where reading the whole file wastes tokens | **Small files (under ~400 lines)** — reading a few small files directly is faster and cheaper |
+| **Multi-file changes & unfamiliar code** where you need to trace callers, types, and tests across files | **Quick, known edits** — if you already know the exact file and line, `grep` + read/edit is simpler |
+| **Native MCP mode** (parallel tool calls with no shell overhead) | **Other languages** outside the 16 supported ones |
 
 ---
 
@@ -22,42 +26,49 @@ Instead of feeding LLMs entire 1,000+ line files, `layers` keeps a resident AST 
 
 ![Multi-Metric Breakdown on Flagship Large Codebases](benchmarks/chart-multimetric.png)
 
-All runs are isolated side-by-side comparisons on `Gemini Hydrogen (Medium)` with **100% pass rate** (typecheck + tests). We keep **both wins and losses** so you can see where `layers` helps and where standard tools (no MCP) are still better. Raw JSON data lives in [benchmarks/](benchmarks/) (reproduce chart: `uv run --with matplotlib --with numpy benchmarks/generate_chart.py`).
+Each benchmark compares standard file tools (**No MCP**) against **`layers`** side by side on `Gemini Hydrogen (Medium)`. Every run passed type-checking and tests (**100% pass rate**). Both wins and losses are shown below so you can see where `layers` actually helps and where regular tools are still better.
 
-### 1. Multi-File Large Repos (1,000–1,900 LOC/file)
+Raw data is in [benchmarks/](benchmarks/). To regenerate the charts, run:
+```bash
+uv run --with matplotlib --with numpy benchmarks/generate_chart.py
+```
 
-| Suite | Tasks | Metric | No MCP (Standard) | `layers` | Delta |
+### 1. Large Multi-File Projects (1,000–1,900 lines/file)
+
+| Project | Tasks | Metric | Standard (No MCP) | `layers` | Change |
 |---|---|---|---:|---:|---:|
-| **`enterprise-erp`** *(12,093 LOC TS, 26 files)* | 3 multi-file tasks | Turns / Tool Calls | 21 / 38 | **18 / 16** | **-14.3% / -57.9%** |
-| | | Uncached / Total Input | 99,649 / 419,571 | **71,518 / 264,420** | **-28.2% / -37.0%** *(up to -53%)* |
-| **`go-erp`** *(8,089 LOC Go, 1k–1.9k LOC/file)* | 3 multi-file tasks | Turns | 19 | **17** | **-10.5%** |
-| | | Uncached / Total Input | 105,083 / 438,782 | **81,650 / 314,943** | **-22.3% / -28.2%** *(up to -40%)* |
+| **`enterprise-erp`** *(12,093 lines TS, 26 files)* | 3 multi-file tasks | Turns / Tool Calls | 21 / 38 | **18 / 16** | **-14.3% / -57.9%** |
+| | | Uncached / Total Input Tokens | 99,649 / 419,571 | **71,518 / 264,420** | **-28.2% / -37.0%** *(up to -53%)* |
+| **`go-erp`** *(8,089 lines Go, 1k–1.9k lines/file)* | 3 multi-file tasks | Turns | 19 | **17** | **-10.5%** |
+| | | Uncached / Total Input Tokens | 105,083 / 438,782 | **81,650 / 314,943** | **-22.3% / -28.2%** *(up to -40%)* |
 
-### 2. Real Open-Source Large Files (Understand + Edit + Test)
+### 2. Large Open-Source Files (Read, Edit, and Test)
 
 | Repo & Task | Mode | Turns | Tools | Uncached Input | Total Input | Time | Winner |
 |---|---|---:|---:|---:|---:|---:|---|
-| **[`valyala/fasthttp`](https://github.com/valyala/fasthttp)** *(5,507L `header.go`, 100+ files — `Peek` + `HasHeader`)* | No MCP vs `layers` CLI | 12 → **7** (-41.7%) | 13 → **7** (-46.2%) | 42,848 → **35,162** (-17.9%) | 201,406 → **155,722** (-22.7%) | 38s → **33s** (-13.2%) | **`layers`** *(all 6 metrics)* |
-| **[`colinhacks/zod`](https://github.com/colinhacks/zod)** *(5,477L `src/types.ts` — `ZodString.noWhitespace`)* | No MCP vs `layers` MCP | 7 → 7 (0%) | 10 → 11 (+10%) | 35,679 → **30,151** (-15.5%) | 164,443 → **143,801** (-12.6%) | 34s → **29s** (-14.7%) | **`layers`** *(tokens & speed)* |
-| **[`tidwall/gjson`](https://github.com/tidwall/gjson)** *(3,846L `gjson.go` — `@count` modifier)* | No MCP vs `layers` MCP | 9 → **8** (-11.1%) | 14 → 15 (+7%) | 36,451 → **33,899** (-7.0%) | 172,024 → **171,834** (-0.1%) | 54s → 55s (+2%) | **`layers`** *(slight edge)* |
+| **[`valyala/fasthttp`](https://github.com/valyala/fasthttp)** *(5,507-line `header.go`, 100+ files — `Peek` + `HasHeader`)* | No MCP vs `layers` CLI | 12 → **7** (-41.7%) | 13 → **7** (-46.2%) | 42,848 → **35,162** (-17.9%) | 201,406 → **155,722** (-22.7%) | 38s → **33s** (-13.2%) | **`layers`** *(all 6 metrics)* |
+| **[`colinhacks/zod`](https://github.com/colinhacks/zod)** *(5,477-line `src/types.ts` — `ZodString.noWhitespace`)* | No MCP vs `layers` MCP | 7 → 7 (0%) | 10 → 11 (+10%) | 35,679 → **30,151** (-15.5%) | 164,443 → **143,801** (-12.6%) | 34s → **29s** (-14.7%) | **`layers`** *(tokens & speed)* |
+| **[`tidwall/gjson`](https://github.com/tidwall/gjson)** *(3,846-line `gjson.go` — `@count` modifier)* | No MCP vs `layers` MCP | 9 → **8** (-11.1%) | 14 → 15 (+7%) | 36,451 → **33,899** (-7.0%) | 172,024 → **171,834** (-0.1%) | 54s → 55s (+2%) | **`layers`** *(slight edge)* |
 
-### 3. Where Standard Tools (No MCP) Won (Honest Losses)
+### 3. Where Standard Tools Won (Honest Losses)
 
-| Repo & Task | Why No MCP Won | No MCP (Standard) | `layers` | Delta |
+| Repo & Task | Why standard tools won | Standard (No MCP) | `layers` | Change |
 |---|---|---:|---:|---:|
-| **Small files (~150 LOC/file)** *(`ledger-api` + `task-engine`, 4 tasks)* | Reading small files in parallel is cheaper than slice/tool round-trips | 27 turns / 100k uncached / 76s | 43 turns / 149k uncached / 129s | +59% turns / +49% uncached |
-| **`enterprise-erp` `purchaseOrderRef`** *(5 files, exact paths named in prompt, CLI)* | Prompt already named every file; parallel `read_file` + `edit_file` beat sequential shell CLI | 9 turns / 35.8k uncached / 30s | 11 turns / 42.3k uncached / 42s | +22% turns / +18% uncached |
-| **Unseen single-file CLI runs** *(`zod-number`, `fasthttp-IsSuccess`, pre-CLI-fix)* | CLI flag friction (`--ids` vs `--id`, `--help`) cost 2–5 retry turns *(fixed in `src/cli.ts`)* | 7t / 29.6k & 6t / 25.8k | 13t / 48.3k & 8t / 38.4k | +49–63% uncached |
+| **Small files (~150 lines/file)** *(`ledger-api` + `task-engine`, 4 tasks)* | Reading small files in parallel is cheaper than calling `layers` tools | 27 turns / 100k uncached / 76s | 43 turns / 149k uncached / 129s | +59% turns / +49% uncached |
+| **`enterprise-erp` `purchaseOrderRef`** *(5 files, exact paths given in prompt, CLI)* | Every file was already named; parallel read/edit beat sequential CLI calls | 9 turns / 35.8k uncached / 30s | 11 turns / 42.3k uncached / 42s | +22% turns / +18% uncached |
+| **Unseen single-file CLI runs** *(`zod-number`, `fasthttp-IsSuccess`, before CLI fixes)* | CLI flag mismatches (`--ids` vs `--id`, `--help`) caused 2–5 extra retry turns *(since fixed in `src/cli.ts`)* | 7t / 29.6k & 6t / 25.8k | 13t / 48.3k & 8t / 38.4k | +49–63% uncached |
 
-### 4. All 16 Languages — End-to-End `layers` MCP vs. No MCP
+### 4. All 16 Languages (Single-File Benchmark)
 
 ![16-Language End-to-End Benchmark: layers MCP vs. No MCP](benchmarks/chart-languages.png)
 
-Isolated side-by-side single-file OSS tasks on `Gemini Hydrogen (Medium)` comparing standard tools (**No MCP**) vs. **`layers` MCP** across all 16 supported languages (raw JSON: [benchmarks/metrics-languages-mcp.json](benchmarks/metrics-languages-mcp.json), collector: [benchmarks/collect-lang-mcp.mjs](benchmarks/collect-lang-mcp.mjs)). All languages with local toolchains installed (`TypeScript`, `Go`, `Python`, `Rust`, `JavaScript`, `C`, `C++`, `Ruby`, `Swift`, `Lua`, `Bash`) passed compiler/syntax/test verification; languages without a local compiler installed (`Java`, `C#`, `PHP`, `Kotlin`, `Zig`) were verified via AST syntax validation and diff review.
+Side-by-side single-file open-source tasks on `Gemini Hydrogen (Medium)` comparing standard tools (**No MCP**) vs. **`layers` MCP** across all 16 languages (raw data: [benchmarks/metrics-languages-mcp.json](benchmarks/metrics-languages-mcp.json), script: [benchmarks/collect-lang-mcp.mjs](benchmarks/collect-lang-mcp.mjs)).
 
-**Key takeaway:** On quick single-file edits where the prompt already names the exact file, `layers` MCP wins in **4/16 languages on total input** (**6/16 on uncached input** — Rust, TypeScript, Java, PHP, C#, Python), while standard `grep` + ranged `read_file` + `edit_file` wins on the other 12/16 because lazy MCP schema loading + slice/apply round-trips cost more than a 6–12 turn direct edit. `layers` earns its keep on **multi-file refactors & unfamiliar large codebases** (Sections 1–2 above), not quick single-file named-path edits.
+Languages with local toolchains installed (`TypeScript`, `Go`, `Python`, `Rust`, `JavaScript`, `C`, `C++`, `Ruby`, `Swift`, `Lua`, `Bash`) were verified with their compiler/tests. The remaining 5 (`Java`, `C#`, `PHP`, `Kotlin`, `Zig`) were verified via syntax checks and diff review.
 
-| Language | OSS Repo & Target File | Turns (No→MCP) | Tools (No→MCP) | Uncached Input (No→MCP) | Total Input (No→MCP) | Total Δ | Time (No→MCP) |
+**Takeaway:** On quick single-file edits where the prompt already names the exact file, `layers` uses fewer total tokens in **4 of 16 languages** (and fewer uncached tokens in **6 of 16**: Rust, TypeScript, Java, PHP, C#, and Python). Standard tools win on the other 12 because MCP tool overhead adds up on short, direct edits. `layers` pays off most on **multi-file changes and large unfamiliar codebases** (Sections 1 and 2).
+
+| Language | Repo & File | Turns (No→MCP) | Tools (No→MCP) | Uncached Input (No→MCP) | Total Input (No→MCP) | Total Δ | Time (No→MCP) |
 |---|---|---:|---:|---:|---:|---:|---:|
 | **Rust** | `BurntSushi/ripgrep` (`defs.rs`, 8,154L) | 11 → **9** | 12 → 15 | 40.9k → **37.5k** (-8.3%) | 182k → **147k** | **-19.4%** | 25s → 28s |
 | **TypeScript** | `colinhacks/zod` (`types.ts`, 5,477L) | 7 → 7 | 10 → 11 | 35.7k → **30.2k** (-15.5%) | 164k → **144k** | **-12.6%** | 34s → **29s** |
@@ -80,7 +91,10 @@ Isolated side-by-side single-file OSS tasks on `Gemini Hydrogen (Medium)` compar
 
 ## Setup
 
-Requires **Node.js 22+**, **Go 1.22+** (for Go repos), and **Rust** (for the native `layers-py` and 13-language `layers-any` Tree-sitter binaries; `layers-py` also has a zero-dep **Python 3.9+** fallback).
+**Requirements:**
+- **Node.js 22+**
+- **Go 1.22+** (for Go projects)
+- **Rust** (to build the fast native parsers for Python and the 13 Tree-sitter languages; Python also has a built-in **Python 3.9+** fallback)
 
 ```bash
 git clone https://github.com/xavortm/layers.git
@@ -90,7 +104,7 @@ npm run build
 npm test
 ```
 
-### MCP Configuration
+### Connecting to Your AI Client (MCP)
 
 Add `layers-mcp` to your MCP client (Antigravity, Claude Code, Cursor, etc.):
 
@@ -105,15 +119,15 @@ Add `layers-mcp` to your MCP client (Antigravity, Claude Code, Cursor, etc.):
 }
 ```
 
-Use `--allow-roots /path/a,/path/b` to allow a single MCP server to serve multiple workspaces.
+Want one MCP server to handle multiple projects? Pass `--allow-roots /path/a,/path/b`.
 
 ---
 
 ## MCP Tools
 
-- **`layers_slice`** — Token-budgeted working slice: editable symbol bodies (auto-folding giant >90-line functions & skeletonizing oversized containers), enclosing scope, referenced types, callee contracts, linked tests, callers, git co-change hints, and `exclude_ids`.
-- **`layers_apply`** — Batched AST-addressed edits (`patch` with single-hunk shorthand or multi-hunk `edits`, `replace`, `create`, `delete`, `import`) with syntax validation, auto-imports, incremental typecheck, and optional `verify: "tests" | "tests_all"`.
-- **`layers_refactor`** — Compiler-grade multi-file symbol rename on CPU.
-- **`layers_expand`** — Escape hatch for symbol bodies (scope-deduplicated), AST `outline` (file, container, or workspace RepoMap), full types, callers, shortest call path, raw line ranges, or symbol-annotated workspace `grep`.
-- **`layers_index_tests`** — Builds a dynamic `symbol -> test` map via V8 coverage (TS), `go test -coverprofile` (Go), or `sys.settrace` (Python).
-- **`layers_undo`** — Restores pre-edit snapshots safely without clobbering external edits.
+- **`layers_slice`** — Returns a compact, token-budgeted view of the code you need to edit: relevant functions (automatically folding very long functions and trimming large classes), surrounding scope, types, callers, related tests, and files that often change together.
+- **`layers_apply`** — Applies targeted edits to specific symbols (patch, replace, create, delete, or add imports), checks syntax, adds missing imports, runs incremental type-checking, and can optionally run related or full tests (`verify: "tests"` or `"tests_all"`).
+- **`layers_refactor`** — Safely renames a symbol across multiple files using the language's compiler/analyzer.
+- **`layers_expand`** — Lets the AI zoom in for more detail when needed: full function bodies, file or repo outlines, full type definitions, callers, shortest call path between functions, raw line ranges, or symbol-aware search (`grep`).
+- **`layers_index_tests`** — Maps which tests cover which functions (using V8 coverage for TypeScript, `go test -coverprofile` for Go, and `sys.settrace` for Python) so `layers` knows which tests to show and run.
+- **`layers_undo`** — Safely rolls back edits made by `layers` without overwriting changes made outside of it.
