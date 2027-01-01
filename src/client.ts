@@ -333,15 +333,27 @@ export function formatCompactSlice(s: SliceResponse): string {
 
   if (s.types.length > 0) {
     out.push("\n## TYPES");
+    let lastFile = "";
     for (const t of s.types) {
-      out.push(`--- ${t.id} ---\n${t.code}`);
+      const [file, sym] = splitSymId(t.id);
+      if (file && file !== lastFile) {
+        out.push(`@ ${file}`);
+        lastFile = file;
+      }
+      out.push(`--- ${sym || t.id} ---\n${t.code}`);
     }
   }
 
   if (s.callees.length > 0) {
-    out.push("\n## CALLEES (contracts)");
+    out.push("\n## CALLEES");
+    let lastFile = "";
     for (const c of s.callees) {
-      out.push(`${c.id}: ${c.signature}`);
+      const [file, sym] = splitSymId(c.id);
+      if (file && file !== lastFile) {
+        out.push(`@ ${file}`);
+        lastFile = file;
+      }
+      out.push(`${sym || c.id}: ${c.signature}`);
     }
   }
 
@@ -396,29 +408,48 @@ export function formatCompactSlice(s: SliceResponse): string {
   return out.join("\n");
 }
 
+function splitSymId(id: string): [string, string] {
+  const idx = id.indexOf("::");
+  return idx >= 0 ? [id.slice(0, idx), id.slice(idx + 2)] : ["", id];
+}
+
 function appendEditableItems(out: string[], items: EditableSliceItem[]): void {
   const shownScopeStateByFile = new Map<
     string,
     { blocks: Set<string>; imports: Set<string> }
   >();
+  // Group editable items by file to eliminate repeated full path prefixes (BPE token savings)
+  const byFile = new Map<string, EditableSliceItem[]>();
   for (const item of items) {
-    out.push(`--- ${item.id} | sha=${item.sha} | L${item.lines[0]}-${item.lines[1]} ---`);
-    if (item.enclosing_scope) {
-      let state = shownScopeStateByFile.get(item.file);
-      if (!state) {
-        state = { blocks: new Set<string>(), imports: new Set<string>() };
-        shownScopeStateByFile.set(item.file, state);
-      }
-      const novel = deduplicateScopeBlocks(
-        item.enclosing_scope,
-        state.blocks,
-        state.imports
-      );
-      if (novel.length > 0) {
-        out.push(`/* scope (${item.file}) */\n${novel}`);
-      }
+    let arr = byFile.get(item.file);
+    if (!arr) {
+      arr = [];
+      byFile.set(item.file, arr);
     }
-    out.push(item.code);
+    arr.push(item);
+  }
+  for (const [file, fileItems] of byFile) {
+    out.push(`@ ${file}`);
+    for (const item of fileItems) {
+      const [, shortName] = splitSymId(item.id);
+      out.push(`--- ${shortName || item.id} | sha=${item.sha} | L${item.lines[0]}-${item.lines[1]} ---`);
+      if (item.enclosing_scope) {
+        let state = shownScopeStateByFile.get(item.file);
+        if (!state) {
+          state = { blocks: new Set<string>(), imports: new Set<string>() };
+          shownScopeStateByFile.set(item.file, state);
+        }
+        const novel = deduplicateScopeBlocks(
+          item.enclosing_scope,
+          state.blocks,
+          state.imports
+        );
+        if (novel.length > 0) {
+          out.push(`/* scope */\n${novel}`);
+        }
+      }
+      out.push(item.code);
+    }
   }
 }
 

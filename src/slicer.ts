@@ -259,9 +259,26 @@ export class Slicer {
       let itemLines =
         item.code.split("\n").length + (effectiveScope ? effectiveScope.split("\n").length + 1 : 0) + 2;
 
-      // Intra-symbol query-focused folding for giant functions (>155 lines, or >100 lines when
-      // exceeding remaining budget on tight budgets) so they don't overflow or crowd out sibling targets.
+      // Structural switch/branch exemplar compression for repetitive dispatch functions (>55L)
+      // plus query-focused intra-symbol folding for giant functions (>155L).
       const remainingTier1 = editableBudget - tier1Used;
+      if (!isSoleExplicitSeed(id) && lineCount > 55) {
+        const commentPrefix = this.backend.getLineCommentPrefix(sym.file);
+        const branchFolded = foldRepetitiveBranches(
+          item.code,
+          sym.startLine,
+          queryTerms,
+          commentPrefix
+        );
+        if (branchFolded.length < item.code.length * 0.85) {
+          item.code = branchFolded;
+          cost = estimateTokens(item.code) + estimateTokens(effectiveScope) + 20;
+          itemLines =
+            item.code.split("\n").length +
+            (effectiveScope ? effectiveScope.split("\n").length + 1 : 0) +
+            2;
+        }
+      }
       if (
         !isSoleExplicitSeed(id) &&
         (lineCount > 155 || (lineCount > 100 && cost > remainingTier1)) &&
@@ -271,7 +288,7 @@ export class Slicer {
       ) {
         const commentPrefix = this.backend.getLineCommentPrefix(sym.file);
         const folded = foldLargeSymbolCode(
-          sym.code,
+          item.code,
           sym.startLine,
           sym.id,
           sym.file,
@@ -1404,5 +1421,94 @@ function foldLargeSymbolCode(
       i = j;
     }
   }
+  return out.join("\n");
+}
+
+/**
+ * Structural Switch/Branch Exemplar Compression:
+ * Detects repetitive case/else-if/match chains (>=6 arms at the same indent)
+ * inside a function. Keeps the first 2 arms, any query-matching arm, and the
+ * final arm (giving exact verbatim anchors for edit_file), while collapsing the
+ * repetitive middle arms into a 1-line summary listing all collapsed labels.
+ */
+function foldRepetitiveBranches(
+  code: string,
+  startLine: number,
+  queryTerms: string[],
+  commentPrefix: string
+): string {
+  const lines = code.split("\n");
+  if (lines.length < 55) return code;
+
+  // Find candidate branch starts grouped by indentation level
+  const armRe = /^(\s*)(?:case\s+([^:]+):|else\s+if\s*\(([^)]+)\)|([A-Za-z0-9_:."'|\s]{2,48})\s*=>)/;
+  const byIndent = new Map<string, Array<{ idx: number; label: string }>>();
+  for (let i = 0; i < lines.length; i++) {
+    const m = armRe.exec(lines[i]);
+    if (!m) continue;
+    const indent = m[1];
+    const label = (m[2] ?? m[3] ?? m[4] ?? "").trim().slice(0, 32);
+    if (!label) continue;
+    let arr = byIndent.get(indent);
+    if (!arr) {
+      arr = [];
+      byIndent.set(indent, arr);
+    }
+    arr.push({ idx: i, label });
+  }
+
+  // Pick the largest repetitive chain (>=6 arms)
+  let bestChain: Array<{ idx: number; label: string }> | undefined;
+  let bestIndent = "";
+  for (const [indent, arr] of byIndent) {
+    if (arr.length >= 6 && (!bestChain || arr.length > bestChain.length)) {
+      bestChain = arr;
+      bestIndent = indent;
+    }
+  }
+  if (!bestChain) return code;
+
+  // Keep arms: first 2, last 1, and any arm whose body matches a query term
+  const keepArm = new Set<number>([0, 1, bestChain.length - 1]);
+  for (let a = 2; a < bestChain.length - 1; a++) {
+    const lo = bestChain[a].idx;
+    const hi = bestChain[a + 1].idx;
+    if (queryTerms.length > 0) {
+      const text = lines.slice(lo, hi).join("\n").toLowerCase();
+      if (queryTerms.some((t) => text.includes(t))) {
+        keepArm.add(a);
+      }
+    }
+  }
+
+  const out: string[] = [];
+  let cursor = 0;
+  let a = 0;
+  while (a < bestChain.length - 1) {
+    if (keepArm.has(a)) {
+      const nextStart = bestChain[a + 1].idx;
+      for (let i = cursor; i < nextStart; i++) out.push(lines[i]);
+      cursor = nextStart;
+      a++;
+    } else {
+      // Collapse contiguous run of unkept arms
+      let b = a;
+      const labels: string[] = [];
+      while (b < bestChain.length - 1 && !keepArm.has(b)) {
+        labels.push(bestChain[b].label);
+        b++;
+      }
+      const runStart = bestChain[a].idx;
+      const runEnd = bestChain[b].idx;
+      for (let i = cursor; i < runStart; i++) out.push(lines[i]);
+      const sample = labels.slice(0, 6).join(", ") + (labels.length > 6 ? `, +${labels.length - 6}` : "");
+      out.push(
+        `${bestIndent}${commentPrefix} ... ${labels.length} similar branches (${sample}) L${startLine + runStart}-L${startLine + runEnd - 1}`
+      );
+      cursor = runEnd;
+      a = b;
+    }
+  }
+  for (let i = cursor; i < lines.length; i++) out.push(lines[i]);
   return out.join("\n");
 }
