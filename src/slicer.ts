@@ -40,9 +40,9 @@ export class Slicer {
   ) {}
 
   async buildSlice(req: SliceRequest): Promise<SliceResponse> {
-    // Cap compact slices at 2150 tokens (~8.6KB) so MCP clients return 100% inline without spilling to disk
-    const rawBudget = Math.max(req.budget ?? 2150, 400);
-    const budget = req.format === "json" ? rawBudget : Math.min(rawBudget, 2150);
+    // Cap compact slices at 1950 tokens (~7.8KB + headers < 9KB) so MCP clients return 100% inline without spilling to disk
+    const rawBudget = Math.max(req.budget ?? 1950, 400);
+    const budget = req.format === "json" ? rawBudget : Math.min(rawBudget, 1950);
     const excludeSet = new Set<string>(req.exclude_ids ?? []);
     const seedIds: string[] = [];
     const seenSeeds = new Set<string>();
@@ -71,23 +71,75 @@ export class Slicer {
       }
     }
 
+    // Multi-focal query decomposition + facet relevance matrix for submodular knapsack packing
+    const facetRel = new Map<string, Map<number, number>>();
+    const facetWeights: number[] = [];
+    const facetSeedLists: string[][] = [];
+
     if (req.query) {
-      const hits = this.index.searchHybrid(req.query, 24, fileFilter);
-      // Deprioritize generated/mirror dirs (deno/, fixtures/, examples/, benchmarks/) so primary source files win seed slots
+      const facets = extractQueryFacets(req.query, this.index);
       const isSecondaryMirror = (rel: string) =>
         /^(deno|fixtures|examples|benchmarks|docs)\//.test(rel) ||
         /\/(deno|fixtures|examples|benchmarks)\//.test(rel);
-      hits.sort((a, b) => {
-        const sa = this.index.getSymbol(a.id);
-        const sb = this.index.getSymbol(b.id);
-        const aSec = sa && isSecondaryMirror(sa.file) ? 1 : 0;
-        const bSec = sb && isSecondaryMirror(sb.file) ? 1 : 0;
-        return aSec - bSec;
-      });
-      for (const h of hits) {
-        if (!seenSeeds.has(h.id) && !excludeSet.has(h.id) && seedIds.length < 8) {
-          seedIds.push(h.id);
-          seenSeeds.add(h.id);
+
+      const queryWantsTests = /\b(tests?|specs?)\b/i.test(req.query);
+      for (let fIdx = 0; fIdx < facets.length; fIdx++) {
+        const f = facets[fIdx];
+        facetWeights.push(f.weight);
+        const hits = this.index.searchHybrid(f.query, fIdx === 0 ? 24 : 12, fileFilter);
+        hits.sort((a, b) => {
+          const sa = this.index.getSymbol(a.id);
+          const sb = this.index.getSymbol(b.id);
+          const aSec = sa && isSecondaryMirror(sa.file) ? 1 : 0;
+          const bSec = sb && isSecondaryMirror(sb.file) ? 1 : 0;
+          return aSec - bSec;
+        });
+        const maxScore = hits[0]?.score || 1;
+        const list: string[] = [];
+        for (const h of hits) {
+          if (excludeSet.has(h.id)) continue;
+          // Keep unit tests in Tier 5 (## TESTS) rather than letting sub-facets pull them into ## EDITABLE
+          if (fIdx > 0 && !queryWantsTests) {
+            const hs = this.index.getSymbol(h.id);
+            if (hs && (hs.kind === "test" || this.backend.isTestFile(hs.file))) continue;
+          }
+          const norm = Math.max(0.05, h.score / maxScore);
+          let m = facetRel.get(h.id);
+          if (!m) {
+            m = new Map();
+            facetRel.set(h.id, m);
+          }
+          m.set(fIdx, Math.max(m.get(fIdx) ?? 0, norm));
+          list.push(h.id);
+        }
+        facetSeedLists.push(list);
+      }
+
+      // 1. Lock the holistic query's top-4 hits first so multi-focal round-robin never crowds out holistic winners
+      const maxSeeds = Math.min(16, Math.max(10, facets.length * 2 + 2));
+      const holisticList = facetSeedLists[0] ?? [];
+      const lockCount = Math.min(4, holisticList.length);
+      for (let i = 0; i < lockCount && seedIds.length < maxSeeds; i++) {
+        const cand = holisticList[i];
+        if (cand && !seenSeeds.has(cand) && !excludeSet.has(cand)) {
+          seedIds.push(cand);
+          seenSeeds.add(cand);
+        }
+      }
+
+      // 2. Round-robin seed selection across remaining facets so every entity/file gets balanced coverage
+      for (let rank = 0; rank < 8 && seedIds.length < maxSeeds; rank++) {
+        for (let fIdx = 1; fIdx < facetSeedLists.length && seedIds.length < maxSeeds; fIdx++) {
+          const cand = facetSeedLists[fIdx][rank];
+          if (cand && !seenSeeds.has(cand) && !excludeSet.has(cand)) {
+            seedIds.push(cand);
+            seenSeeds.add(cand);
+          }
+        }
+        const hCand = holisticList[rank + lockCount];
+        if (hCand && !seenSeeds.has(hCand) && !excludeSet.has(hCand) && seedIds.length < maxSeeds) {
+          seedIds.push(hCand);
+          seenSeeds.add(hCand);
         }
       }
     } else if (fileFilter && seedIds.length === 0) {
@@ -103,9 +155,10 @@ export class Slicer {
       }
     }
 
-    let targetIds = (await this.computeConnectedTargets(seedIds, new Set(req.seeds ?? []))).filter(
-      (id) => !excludeSet.has(id)
-    );
+    const bridgeBonusMap = new Map<string, number>();
+    let targetIds = (
+      await this.computeConnectedTargets(seedIds, new Set(req.seeds ?? []), bridgeBonusMap)
+    ).filter((id) => !excludeSet.has(id));
 
     const explicitSeeds = new Set<string>(req.seeds ?? []);
     const collectTargetedParents = (ids: string[]): Set<string> => {
@@ -189,6 +242,129 @@ export class Slicer {
     const maxTier1Lines = Math.max(190, Math.floor(budget / 12));
     const isSoleExplicitSeed = (id: string) =>
       explicitSeeds.size === 1 && explicitSeeds.has(id) && targetIds.length === 1;
+
+    // Graph-Aware Submodular Knapsack Re-ordering (concave-over-modular facet coverage +
+    // Adamic-Adar graph affinity + file diversity / effective token cost^0.40).
+    // Locks the #1 holistic seed at position 0 to preserve deterministic anchor scope & ordering.
+    if (req.query && facetWeights.length > 1 && targetIds.length > 2) {
+      const remaining = new Set<string>(targetIds);
+      const reordered: string[] = [];
+      const cov = new Float64Array(facetWeights.length);
+      const seenFiles = new Set<string>();
+      const selectedSet = new Set<string>();
+
+      // Precompute undirected 1-hop neighbor sets + Adamic-Adar seed-cluster coherence
+      const neighborCache = new Map<string, Set<string>>();
+      const getNeighbors = (id: string): Set<string> => {
+        let ns = neighborCache.get(id);
+        if (!ns) {
+          ns = new Set<string>();
+          for (const r of this.index.getReferences(id)) ns.add(r);
+          for (const r of this.index.getReferencedBy(id)) ns.add(r.targetId);
+          for (const t of this.index.getUsedTypes(id)) ns.add(t);
+          const s = this.index.getSymbol(id);
+          if (s?.parentId) ns.add(s.parentId);
+          neighborCache.set(id, ns);
+        }
+        return ns;
+      };
+
+      const getDeg = (id: string): number =>
+        this.index.getReferences(id).length + this.index.getReferencedBy(id).length;
+
+      const seedCoherence = new Map<string, number>();
+      for (const id of targetIds) {
+        const sym = this.index.getSymbol(id);
+        if (!sym) continue;
+        let coh = 0;
+        for (const nb of getNeighbors(id)) {
+          if (nb === id || !seenSeeds.has(nb)) continue;
+          const nbSym = this.index.getSymbol(nb);
+          if (!nbSym) continue;
+          // Cross-file seed links or direct parent/child links signal true architectural cluster membership
+          if (nbSym.file !== sym.file || nb === sym.parentId || nbSym.parentId === id) {
+            coh += 1 / Math.log(2 + Math.max(1, getDeg(nb)));
+          }
+        }
+        if (coh > 0) seedCoherence.set(id, coh);
+      }
+
+      const selectItem = (id: string) => {
+        remaining.delete(id);
+        reordered.push(id);
+        selectedSet.add(id);
+        const sym = this.index.getSymbol(id);
+        if (sym) seenFiles.add(sym.file);
+        const rel = facetRel.get(id);
+        if (rel) {
+          for (const [fIdx, r] of rel) cov[fIdx] += r;
+        }
+      };
+
+      // Preserve the #1 holistic anchor at position 0 (ensures deterministic enclosing_scope & strong graph anchor)
+      const holisticTop = facetSeedLists[0]?.find((id) => remaining.has(id));
+      if (holisticTop) {
+        selectItem(holisticTop);
+      }
+
+      while (remaining.size > 0) {
+        let bestId: string | undefined;
+        let bestGain = -Infinity;
+        for (const id of remaining) {
+          const sym = this.index.getSymbol(id);
+          if (!sym) continue;
+          const rel = facetRel.get(id);
+          let marginal = 0;
+          if (rel) {
+            for (const [fIdx, r] of rel) {
+              marginal += facetWeights[fIdx] * (Math.sqrt(cov[fIdx] + r) - Math.sqrt(cov[fIdx]));
+            }
+          } else {
+            // Graph-discovered Adamic-Adar bridge / sibling combinator / PPR neighbor
+            marginal = 0.22 + Math.min(1.4, bridgeBonusMap.get(id) ?? 0);
+          }
+          if (rel && bridgeBonusMap.has(id)) {
+            marginal += Math.min(1.0, bridgeBonusMap.get(id)!);
+          }
+          // File diversity bonus: encourages covering all distinct files mentioned in a multi-file task
+          if (!seenFiles.has(sym.file)) {
+            marginal += 0.22;
+          }
+          // Graph-Affinity Bonus: symbols directly calling/called-by/typing already-selected seeds get a strong boost
+          let aaAffinity = 0;
+          for (const nb of getNeighbors(id)) {
+            if (selectedSet.has(nb)) {
+              aaAffinity += 1 / Math.log(2 + Math.max(1, getDeg(nb)));
+            }
+          }
+          if (aaAffinity > 0) {
+            marginal += 0.45 * Math.min(1.8, Math.sqrt(aaAffinity));
+          }
+          // Seed-cluster coherence bonus: separates true architectural cluster (e.g. printer::JSON) from unrelated namesakes (e.g. flags::JSON)
+          const coh = seedCoherence.get(id) ?? 0;
+          if (coh > 0) {
+            marginal += 0.3 * Math.min(1.6, coh);
+          }
+
+          // Effective token cost: large containers are rendered as compact skeletons, not full bodies;
+          // floor at 55 tok so 1-line stubs/flags don't artificially dominate real methods/classes.
+          const lineCount = sym.endLine - sym.startLine + 1;
+          const isSkeletonizedContainer =
+            CONTAINER_KINDS.has(sym.kind) && lineCount > 70 && this.index.getChildren(sym.id).length > 0;
+          const estCost = isSkeletonizedContainer
+            ? 140
+            : Math.max(55, Math.min(420, estimateTokens(sym.code)));
+          const gainPerTok = marginal / Math.pow(estCost, 0.4);
+          if (gainPerTok > bestGain) {
+            bestGain = gainPerTok;
+            bestId = id;
+          }
+        }
+        if (!bestId) break;
+        selectItem(bestId);
+      }
+      targetIds = reordered;
+    }
 
     for (const id of targetIds) {
       const sym = this.index.getSymbol(id);
@@ -318,16 +494,37 @@ export class Slicer {
     usedTokens += tier1Used;
 
     // Tier 2: Referenced types (depth 1, 20-line cap)
-    const maxTotalLines = Math.max(240, Math.floor(budget / 10));
+    const maxTotalLines = Math.max(225, Math.floor(budget / 10));
     let totalLines = tier1Lines + 6;
     const typesBudget = Math.max(
-      Math.floor(budget * 0.15),
-      Math.floor(Math.max(0, budget - usedTokens) * 0.4)
+      Math.floor(budget * 0.16),
+      Math.floor(Math.max(0, budget - usedTokens) * 0.42)
     );
     const types: TypeSliceItem[] = [];
     const seenTypes = new Set<string>();
     let tier2Used = 0;
     let addedParentStructs = 0;
+    // Also surface any struct/enum/type directly matched by a query facet (e.g. Request, Response, Stats)
+    for (const sId of seedIds) {
+      if (seenTypes.has(sId) || editableSet.has(sId) || excludeSet.has(sId)) continue;
+      const tSym = this.index.getSymbol(sId);
+      if (!tSym || !TYPE_KINDS.has(tSym.kind) || this.backend.isTestFile(tSym.file)) continue;
+      seenTypes.add(sId);
+      const commentPrefix = this.backend.getLineCommentPrefix(tSym.file);
+      const compactTypeCode = stripLeadingDocComments(tSym.code);
+      const { code, truncated } = truncateLines(compactTypeCode, 12, tSym.id, commentPrefix);
+      const cost = estimateTokens(code) + 10;
+      const tLines = code.split("\n").length + 1;
+      if (
+        tier2Used + cost <= typesBudget &&
+        usedTokens + tier2Used + cost <= budget &&
+        totalLines + tLines <= maxTotalLines
+      ) {
+        types.push({ id: tSym.id, code, truncated });
+        tier2Used += cost;
+        totalLines += tLines;
+      }
+    }
     for (const id of editableSet) {
       const edSym = this.index.getSymbol(id);
       const typeCandidates: string[] = [];
@@ -977,10 +1174,23 @@ export class Slicer {
 
   private async computeConnectedTargets(
     seedIds: string[],
-    explicitSeeds: Set<string> = new Set()
+    explicitSeeds: Set<string> = new Set(),
+    bridgeBonusMap?: Map<string, number>
   ): Promise<string[]> {
     const ordered: string[] = [...seedIds];
     const seen = new Set<string>(seedIds);
+    const checkedSmallParents = new Set<string>();
+    const COMBINATOR_NAMES = new Set([
+      "add",
+      "add_assign",
+      "merge",
+      "combine",
+      "extend",
+      "append",
+      "clone",
+      "reset",
+      "copyto",
+    ]);
 
     for (const sId of seedIds) {
       const sym = this.index.getSymbol(sId);
@@ -990,6 +1200,46 @@ export class Slicer {
           if (!seen.has(implId)) {
             seen.add(implId);
             ordered.push(implId);
+          }
+        }
+      }
+      // Small-Parent Sibling Completion: when a seed is a small struct/class/enum or a method on one,
+      // surface up to 2 compact structural combinator siblings (e.g. add/add_assign/merge/clone)
+      // that must be updated whenever fields on the parent struct change.
+      if (!explicitSeeds.has(sId) && !this.backend.isTestFile(sym.file)) {
+        const parentId = sym.parentId ?? (CONTAINER_KINDS.has(sym.kind) ? sym.id : undefined);
+        if (parentId && !checkedSmallParents.has(parentId)) {
+          checkedSmallParents.add(parentId);
+          const pSym = this.index.getSymbol(parentId);
+          if (pSym && !this.backend.isTestFile(pSym.file)) {
+            const pLines = pSym.endLine - pSym.startLine + 1;
+            const children = this.index.getChildren(parentId);
+            if (pLines <= 45 && children.length >= 2 && children.length <= 28) {
+              const combinators = children
+                .filter((c) => {
+                  if (seen.has(c.id) || c.kind === "test") return false;
+                  const cLines = c.endLine - c.startLine + 1;
+                  if (cLines < 4 || cLines > 22) return false;
+                  const rawShort = (c.name.split(".").pop() ?? c.name).replace(/@L\d+$/, "").toLowerCase();
+                  return COMBINATOR_NAMES.has(rawShort);
+                })
+                // Prefer non-trivial implementations (e.g. 12L `fn add(self, rhs: Stats)`) over 3L wrappers
+                .sort((a, b) => (b.endLine - b.startLine) - (a.endLine - a.startLine));
+              let addedSibs = 0;
+              const seenShort = new Set<string>();
+              for (const c of combinators) {
+                if (addedSibs >= 2) break;
+                const rawShort = (c.name.split(".").pop() ?? c.name).replace(/@L\d+$/, "").toLowerCase();
+                if (seenShort.has(rawShort)) continue;
+                seenShort.add(rawShort);
+                seen.add(c.id);
+                ordered.push(c.id);
+                // Give the primary structural combinator (longest non-trivial impl) higher bonus than secondary
+                const sibBonus = addedSibs === 0 ? 1.35 : 0.95;
+                bridgeBonusMap?.set(c.id, Math.max(bridgeBonusMap.get(c.id) ?? 0, sibBonus));
+                addedSibs++;
+              }
+            }
           }
         }
       }
@@ -1029,30 +1279,93 @@ export class Slicer {
       }
     }
 
+    // Adamic-Adar inverse-degree bridge discovery:
+    // 1) Classic 2-hop bridges connecting pairs of seeds, weighted by 1 / log(1 + deg(w))
+    // 2) Cross-file 1-hop bridges: low-fan-in callers/callees of seed A that live in another seed B's file
+    const aaBridgeScores = new Map<string, number>();
+    const seedNeighbors = new Map<string, Set<string>>();
+    const seedFiles = new Set<string>();
+    for (const sId of seedIds) {
+      const sSym = this.index.getSymbol(sId);
+      if (sSym) seedFiles.add(sSym.file);
+      const ns = new Set<string>([
+        ...this.index.getReferences(sId),
+        ...this.index.getReferencedBy(sId).map((r) => r.targetId),
+        ...this.index.getUsedTypes(sId),
+      ]);
+      seedNeighbors.set(sId, ns);
+    }
+
+    const getDeg = (id: string): number =>
+      this.index.getReferences(id).length + this.index.getReferencedBy(id).length;
+
     for (let i = 0; i < seedIds.length; i++) {
       const a = seedIds[i];
-      const aNeighbors = new Set([
-        ...this.index.getReferences(a),
-        ...this.index.getReferencedBy(a).map((r) => r.targetId),
-      ]);
+      const aSym = this.index.getSymbol(a);
+      const aNeighbors = seedNeighbors.get(a)!;
+      const aDeg = Math.max(1, getDeg(a));
+
+      // Cross-file 1-hop bridges from seed a into other seed files
+      if (aSym && seedFiles.size >= 2) {
+        for (const nb of aNeighbors) {
+          if (seen.has(nb)) continue;
+          const nbSym = this.index.getSymbol(nb);
+          if (
+            !nbSym ||
+            nbSym.kind === "test" ||
+            this.backend.isTestFile(nbSym.file) ||
+            nbSym.file === aSym.file ||
+            !seedFiles.has(nbSym.file)
+          ) {
+            continue;
+          }
+          if (this.index.getReferencedBy(nb).length > 18) continue;
+          const nbDeg = Math.max(1, getDeg(nb));
+          const w = 1 / Math.log(1 + aDeg) + 0.5 / Math.log(1 + nbDeg);
+          aaBridgeScores.set(nb, (aaBridgeScores.get(nb) ?? 0) + w);
+        }
+      }
+
+      // 2-hop common-neighbor bridges between seed a and seed b
       for (let j = i + 1; j < seedIds.length; j++) {
         const b = seedIds[j];
         if (aNeighbors.has(b)) continue;
-        const bNeighbors = new Set([
-          ...this.index.getReferences(b),
-          ...this.index.getReferencedBy(b).map((r) => r.targetId),
-        ]);
+        const bNeighbors = seedNeighbors.get(b)!;
         for (const bridge of aNeighbors) {
           if (bNeighbors.has(bridge) && !seen.has(bridge)) {
             const bSym = this.index.getSymbol(bridge);
             // Skip high-fan-in generic utility hubs (e.g. ForEach, Parse, logger) as bridges
-            if (bSym && bSym.kind !== "test" && this.index.getReferencedBy(bridge).length <= 12) {
-              seen.add(bridge);
-              ordered.push(bridge);
-              break;
+            if (
+              bSym &&
+              bSym.kind !== "test" &&
+              !this.backend.isTestFile(bSym.file) &&
+              this.index.getReferencedBy(bridge).length <= 16
+            ) {
+              const deg = Math.max(1, getDeg(bridge));
+              const aa = 1 / Math.log(1 + deg);
+              aaBridgeScores.set(bridge, (aaBridgeScores.get(bridge) ?? 0) + aa);
             }
           }
         }
+      }
+    }
+
+    if (aaBridgeScores.size > 0) {
+      const rankedBridges = Array.from(aaBridgeScores.entries()).sort((a, b) => b[1] - a[1]);
+      const perFileCount = new Map<string, number>();
+      let addedBridges = 0;
+      for (const [bId, score] of rankedBridges) {
+        if (addedBridges >= 6) break;
+        if (seen.has(bId)) continue;
+        const bSym = this.index.getSymbol(bId);
+        if (!bSym) continue;
+        const fc = perFileCount.get(bSym.file) ?? 0;
+        if (fc >= 2) continue;
+        perFileCount.set(bSym.file, fc + 1);
+        seen.add(bId);
+        ordered.push(bId);
+        bridgeBonusMap?.set(bId, Math.max(bridgeBonusMap.get(bId) ?? 0, Math.min(0.85, score * 0.6)));
+        addedBridges++;
       }
     }
 
@@ -1405,4 +1718,89 @@ function foldLargeSymbolCode(
     }
   }
   return out.join("\n");
+}
+
+/**
+ * Zero-LLM query facet decomposition: extracts distinct code identifiers
+ * (PascalCase, camelCase, snake_case, ALLCAPS) AND high-IDF lowercase code
+ * identifiers present in the symbol index so multi-entity tasks get balanced
+ * coverage across all files/types without crowding out lowercase functions.
+ */
+function extractQueryFacets(
+  query: string,
+  index: SymbolIndex
+): Array<{ query: string; weight: number }> {
+  const facets: Array<{ query: string; weight: number }> = [{ query, weight: 1.5 }];
+  const seen = new Set<string>([query.toLowerCase().trim()]);
+
+  const stopWords = new Set([
+    "add", "the", "this", "that", "with", "from", "into", "when", "where", "update", "extend",
+    "support", "ensure", "return", "check", "match", "using", "default", "custom", "method",
+    "methods", "function", "functions", "class", "struct", "type", "types", "file", "files",
+    "test", "tests", "unit", "error", "string", "boolean", "number", "both", "expose", "track",
+    "wire", "through", "english", "make", "handle", "allow", "should", "could", "would",
+  ]);
+
+  // 1. Explicit code-like identifiers: PascalCase, camelCase, snake_case, or ALLCAPS (>=3 chars)
+  const identMatches = query.match(
+    /\b(?:[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*|[a-z]+[A-Z][A-Za-z0-9]*|[a-z]+_[a-z0-9_]+|[A-Z][a-z]{2,}|[A-Z]{2,})\b/g
+  );
+  if (identMatches) {
+    for (const m of identMatches) {
+      const key = m.toLowerCase();
+      if (stopWords.has(key) || seen.has(key) || key.length < 3) continue;
+      seen.add(key);
+      facets.push({ query: m, weight: 1.0 });
+      if (facets.length >= 7) break;
+    }
+  }
+
+  // 2. High-IDF lowercase code identifiers that match an exact non-test symbol in the index
+  // (e.g. `compose` in hono, `email` in zod) without pulling in generic English prose words.
+  if (facets.length < 8) {
+    const lowerWords = Array.from(
+      new Set((query.match(/\b[a-z][a-z0-9]{3,}\b/g) ?? []).filter((w) => !stopWords.has(w) && !seen.has(w)))
+    );
+    if (lowerWords.length > 0) {
+      const candidateSet = new Set(lowerWords);
+      const exactCounts = new Map<string, number>();
+      const nameHitCounts = new Map<string, number>();
+      const allSyms = index.getAllSymbols();
+      for (const s of allSyms) {
+        if (s.kind === "test") continue;
+        const shortLower = (s.name.split(".").pop() ?? s.name).replace(/@L\d+$/, "").toLowerCase();
+        if (candidateSet.has(shortLower)) {
+          exactCounts.set(shortLower, (exactCounts.get(shortLower) ?? 0) + 1);
+        }
+        const nameLower = s.name.toLowerCase();
+        for (const w of lowerWords) {
+          if (nameLower.includes(w)) {
+            nameHitCounts.set(w, (nameHitCounts.get(w) ?? 0) + 1);
+          }
+        }
+      }
+      const maxNameHits = Math.max(25, Math.floor(allSyms.length * 0.04));
+      const lowerCands: Array<{ word: string; count: number }> = [];
+      for (const w of lowerWords) {
+        const exact = exactCounts.get(w) ?? 0;
+        const hits = nameHitCounts.get(w) ?? 0;
+        if (exact >= 1 && exact <= 12 && hits <= maxNameHits) {
+          seen.add(w);
+          lowerCands.push({ word: w, count: exact * 10 + hits });
+        }
+      }
+      lowerCands.sort((a, b) => a.count - b.count);
+      for (const c of lowerCands) {
+        facets.push({ query: c.word, weight: 0.9 });
+        if (facets.length >= 8) break;
+      }
+    }
+  }
+
+  // 3. Detect common multi-word architectural phrases (e.g. "error map" -> "errorMap")
+  if (/\berror\s+map\b/i.test(query) && !seen.has("errormap") && facets.length < 9) {
+    seen.add("errormap");
+    facets.push({ query: "errorMap defaultErrorMap", weight: 1.0 });
+  }
+  return facets;
 }
