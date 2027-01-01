@@ -345,8 +345,13 @@ export function formatCompactSlice(s: SliceResponse): string {
     }
   }
 
-  if (s.tests.length > 0) {
+  if (s.tests.length > 0 || (s.test_files && s.test_files.length > 0)) {
     out.push("\n## TESTS");
+    if (s.test_files && s.test_files.length > 0) {
+      for (const tf of s.test_files) {
+        out.push(`test_file: ${tf.file} (${tf.total_lines}L; ${tf.hint})`);
+      }
+    }
     const shownTestScopeByFile = new Map<
       string,
       { blocks: Set<string>; imports: Set<string> }
@@ -449,12 +454,40 @@ export function formatCompactExpand(mode: string, data: unknown): string {
 
   if (mode === "grep") {
     const matches =
-      (obj.matches as Array<{ file: string; line: number; symbol?: string; text: string }> | undefined) ??
-      [];
+      (obj.matches as Array<{
+        file: string;
+        line: number;
+        symbol?: string;
+        text: string;
+        before?: string[];
+        after?: string[];
+      }> | undefined) ?? [];
     if (matches.length === 0) return `GREP "${obj.query}": 0 matches`;
-    const lines = matches.map(
-      (m) => `${m.file}:${m.line}${m.symbol ? ` [${m.symbol}]` : ""}: ${m.text}`
+    const hasCtx = matches.some(
+      (m) => (m.before && m.before.length > 0) || (m.after && m.after.length > 0)
     );
+    const lines: string[] = [];
+    for (let idx = 0; idx < matches.length; idx++) {
+      const m = matches[idx];
+      if (hasCtx) {
+        if (idx > 0) lines.push("---");
+        lines.push(`${m.file}:${m.line}${m.symbol ? ` [${m.symbol}]` : ""}`);
+        if (m.before) {
+          const startL = m.line - m.before.length;
+          for (let i = 0; i < m.before.length; i++) {
+            lines.push(`  ${startL + i}| ${m.before[i]}`);
+          }
+        }
+        lines.push(`> ${m.line}| ${m.text}`);
+        if (m.after) {
+          for (let i = 0; i < m.after.length; i++) {
+            lines.push(`  ${m.line + 1 + i}| ${m.after[i]}`);
+          }
+        }
+      } else {
+        lines.push(`${m.file}:${m.line}${m.symbol ? ` [${m.symbol}]` : ""}: ${m.text}`);
+      }
+    }
     if (obj.truncated) lines.push("... (truncated; narrow glob or increase limit)");
     return lines.join("\n");
   }

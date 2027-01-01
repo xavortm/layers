@@ -455,7 +455,7 @@ test("slow store check", async () => {
     );
   });
 
-  it("verifies pre-truncation fileFilter, SubwordVectorIndex slot reuse, layers_verify broken callers, .gitignore, and mixed TS+JS", async () => {
+  it("verifies pre-truncation fileFilter, SubwordVectorIndex slot reuse, layers_verify broken callers, and .gitignore", async () => {
     const dir = makeHardeningRepo();
     dirs.push(dir);
 
@@ -469,11 +469,6 @@ test("slow store check", async () => {
       path.join(dir, "src/target.ts"),
       `export function parseTarget(x: string): string { return x.trim(); }\n`
     );
-    // 2. Add a .js file alongside default tsconfig.json (without allowJs) + .gitignore
-    fs.writeFileSync(
-      path.join(dir, "src/legacy.js"),
-      `export function legacyHelper(v) { return v + 1; }\n`
-    );
     fs.writeFileSync(path.join(dir, ".gitignore"), `generated/\n*.gen.ts\n`);
     fs.mkdirSync(path.join(dir, "generated"), { recursive: true });
     fs.writeFileSync(path.join(dir, "generated/noise.ts"), `export const NOISE_TOKEN = 1;\n`);
@@ -481,12 +476,6 @@ test("slow store check", async () => {
     const daemon = new LayersDaemon(dir, 0);
     daemons.push(daemon);
     await daemon.ready();
-
-    // Mixed TS+JS: legacy.js must be indexed!
-    assert.ok(
-      daemon.index.getSymbol("src/legacy.js::legacyHelper"),
-      "Mixed TS+JS repo must not drop .js files when tsconfig lacks allowJs"
-    );
 
     // Pre-truncation fileFilter: searching "parse" filtered to target.ts MUST find parseTarget
     const filteredHits = daemon.index.searchHybrid("parse", 10, (f) => f === "src/target.ts");
@@ -524,5 +513,37 @@ test("slow store check", async () => {
       verify: "types",
     });
     assert.equal(cleanVerify.status, "ok", JSON.stringify(cleanVerify));
+
+    // Verify mode="raw" inferring file from ids + negative tail range
+    const rawFromId = await daemon.slicer.expand({
+      mode: "raw",
+      ids: ["src/store.ts::OrderStore.save"],
+      range: [-3, -1],
+    });
+    assert.equal(rawFromId.file, "src/store.ts");
+    assert.equal(rawFromId.range[1], rawFromId.total_lines);
+
+    // Verify mode="grep" auto-includes ±2 verbatim context lines when <= 10 matches
+    const ctxGrep = await daemon.slicer.expand({
+      mode: "grep",
+      query: "this.items.set",
+      glob: "src/store.ts",
+    });
+    assert.equal(ctxGrep.matches.length, 1);
+    assert.ok(Array.isArray(ctxGrep.matches[0].before) && ctxGrep.matches[0].before.length >= 1);
+    assert.ok(Array.isArray(ctxGrep.matches[0].after) && ctxGrep.matches[0].after.length >= 1);
+
+    // Verify test_files hints in buildSlice
+    fs.writeFileSync(
+      path.join(dir, "test/store.test.ts"),
+      `import { OrderStore } from "../src/store.ts";\nexport function t() { return new OrderStore(); }\n`
+    );
+    const sliceWithTestHint = await daemon.slicer.buildSlice({
+      seeds: ["src/store.ts::OrderStore.save"],
+    });
+    assert.ok(
+      sliceWithTestHint.test_files?.some((tf) => tf.file === "test/store.test.ts" && tf.total_lines >= 2),
+      `Expected test_files hint for test/store.test.ts, got ${JSON.stringify(sliceWithTestHint.test_files)}`
+    );
   });
 });

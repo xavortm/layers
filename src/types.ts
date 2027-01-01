@@ -86,6 +86,12 @@ export interface SkeletonSliceItem {
   skeleton: string;
 }
 
+export interface TestFileHint {
+  file: string;
+  total_lines: number;
+  hint: string;
+}
+
 export interface SliceResponse {
   budget: number;
   estimated_tokens: number;
@@ -95,6 +101,7 @@ export interface SliceResponse {
   types: TypeSliceItem[];
   callees: ContractSliceItem[];
   tests: EditableSliceItem[];
+  test_files?: TestFileHint[];
   callers: CallerSummaryItem[];
   co_changed?: CoChangedItem[];
 }
@@ -106,6 +113,7 @@ export interface ExpandRequest {
   range?: [number, number];
   query?: string;
   glob?: string;
+  context?: number;
   from?: string;
   to?: string;
   max_depth?: number;

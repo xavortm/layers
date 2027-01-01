@@ -586,8 +586,8 @@ impl UniversalWorkspace {
     }
 }
 
-fn is_c_family(l: LangId) -> bool {
-    matches!(l, LangId::C | LangId::Cpp)
+fn is_c_family(_l: LangId) -> bool {
+    false
 }
 
 pub fn parse_tree(lang: LangId, content: &str) -> Option<Tree> {
@@ -717,23 +717,8 @@ fn node_text<'a>(node: Node, text: &'a str) -> &'a str {
     text.get(node.start_byte()..node.end_byte()).unwrap_or("")
 }
 
-pub fn is_import_node(lang: LangId, spec: &LangSpec, node: Node, text: &str) -> bool {
-    let k = node.kind();
-    if lang == LangId::JavaScript && matches!(k, "lexical_declaration" | "variable_declaration") {
-        let t = node_text(node, text);
-        return t.contains("require(") && !t.contains("function") && !t.contains("=>");
-    }
-    if lang == LangId::Ruby && k == "call" {
-        let t = node_text(node, text).trim_start();
-        return t.starts_with("require ") || t.starts_with("require(") || t.starts_with("require_relative");
-    }
-    if lang == LangId::Zig && k == "variable_declaration" {
-        return node_text(node, text).contains("@import(");
-    }
-    if lang == LangId::Lua && (k == "variable_declaration" || k == "assignment_statement") {
-        return node_text(node, text).contains("require");
-    }
-    spec.import_kinds.contains(&k)
+pub fn is_import_node(_lang: LangId, spec: &LangSpec, node: Node, _text: &str) -> bool {
+    spec.import_kinds.contains(&node.kind())
 }
 
 fn extract_words(s: &str) -> HashSet<String> {
@@ -814,6 +799,7 @@ fn is_rust_test_attr(attr_text: &str) -> bool {
         || path.ends_with("::wasm_bindgen_test")
 }
 
+#[allow(dead_code)]
 fn is_annotation_named(attr_text: &str, expected: &[&str]) -> bool {
     let trimmed = attr_text.trim();
     // Handles Java/Kotlin `@Test`, `@ParameterizedTest(...)` and C# `[Fact]`, `[Test]`, `[Theory]`
@@ -837,20 +823,11 @@ fn is_annotation_named(attr_text: &str, expected: &[&str]) -> bool {
     false
 }
 
-fn has_test_attr(lang: LangId, node: Node, spec: &LangSpec, text: &str) -> bool {
-    let check_text = |s: &str| match lang {
-        LangId::Rust => is_rust_test_attr(s),
-        LangId::Java | LangId::Kotlin => {
-            is_annotation_named(s, &["Test", "ParameterizedTest", "RepeatedTest"])
-        }
-        LangId::CSharp => is_annotation_named(s, &["Fact", "Test", "Theory", "TestMethod"]),
-        _ => false,
-    };
-
+fn has_test_attr(_lang: LangId, node: Node, spec: &LangSpec, text: &str) -> bool {
     let mut cur = node;
     while let Some(prev) = cur.prev_sibling() {
         if spec.attr_kinds.contains(&prev.kind()) {
-            if check_text(node_text(prev, text)) {
+            if is_rust_test_attr(node_text(prev, text)) {
                 return true;
             }
             cur = prev;
@@ -858,71 +835,19 @@ fn has_test_attr(lang: LangId, node: Node, spec: &LangSpec, text: &str) -> bool 
             break;
         }
     }
-    // Check child modifiers/annotations (Java/C#/Kotlin/Swift)
-    let mut cursor = node.walk();
-    for ch in node.children(&mut cursor) {
-        let k = ch.kind();
-        if k == "modifiers" || k == "attribute_list" || spec.attr_kinds.contains(&k) {
-            if k == "modifiers" {
-                let mut mc = ch.walk();
-                for mch in ch.children(&mut mc) {
-                    if spec.attr_kinds.contains(&mch.kind()) && check_text(node_text(mch, text)) {
-                        return true;
-                    }
-                }
-            } else if check_text(node_text(ch, text)) {
-                return true;
-            }
-        }
-    }
     false
 }
 
-fn extract_node_name(lang: LangId, node: Node, text: &str) -> Option<(String, usize, usize)> {
-    // 1. Direct `name` field
+fn extract_node_name(_lang: LangId, node: Node, text: &str) -> Option<(String, usize, usize)> {
     if let Some(n) = node.child_by_field_name("name") {
         let s = node_text(n, text).trim();
         if !s.is_empty() {
             return Some((s.to_string(), n.start_byte(), n.end_byte()));
         }
     }
-    // 2. C / C++ `declarator` (may be nested: pointer_declarator -> function_declarator -> identifier)
-    if matches!(lang, LangId::C | LangId::Cpp) {
-        if let Some(decl) = node.child_by_field_name("declarator") {
-            return extract_c_declarator_name(decl, text);
-        }
-    }
-    // 3. Zig `variable_declaration` / `function_declaration` / `test_declaration`
-    if lang == LangId::Zig {
-        let mut cursor = node.walk();
-        for ch in node.children(&mut cursor) {
-            if ch.kind() == "identifier" {
-                let s = node_text(ch, text);
-                return Some((s.to_string(), ch.start_byte(), ch.end_byte()));
-            }
-            if node.kind() == "test_declaration" {
-                let raw = node_text(ch, text).trim();
-                if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
-                    let inner = raw.trim_matches('"');
-                    return Some((format!("test_{}", inner.replace(' ', "_")), ch.start_byte(), ch.end_byte()));
-                }
-            }
-        }
-    }
-    // 4. Swift / Kotlin / Ruby / Lua / Bash fallback: first identifier/type_identifier child
     let mut cursor = node.walk();
     for ch in node.children(&mut cursor) {
-        if matches!(
-            ch.kind(),
-            "identifier"
-                | "type_identifier"
-                | "simple_identifier"
-                | "constant"
-                | "name"
-                | "word"
-                | "dot_index_expression"
-                | "method_index_expression"
-        ) {
+        if matches!(ch.kind(), "identifier" | "type_identifier") {
             let s = node_text(ch, text).trim();
             if !s.is_empty() {
                 return Some((s.to_string(), ch.start_byte(), ch.end_byte()));
@@ -932,6 +857,7 @@ fn extract_node_name(lang: LangId, node: Node, text: &str) -> Option<(String, us
     None
 }
 
+#[allow(dead_code)]
 fn extract_c_declarator_name(node: Node, text: &str) -> Option<(String, usize, usize)> {
     match node.kind() {
         "identifier" | "field_identifier" | "type_identifier" | "destructor_name" | "operator_name" => {
@@ -1116,53 +1042,20 @@ fn extract_signature(node: Node, text: &str, _block_style: BlockStyle) -> String
     collapse_ws(trimmed, 160)
 }
 
-fn is_exported_decl(lang: LangId, node: Node, text: &str, name: &str, wrapped_export: bool) -> bool {
+fn is_exported_decl(_lang: LangId, node: Node, text: &str, _name: &str, wrapped_export: bool) -> bool {
     if wrapped_export {
         return true;
     }
     let header = decl_header_slice(node, text);
     let trimmed = header.trim_start();
-    match lang {
-        LangId::Rust | LangId::Zig => trimmed.starts_with("pub ") || trimmed.starts_with("pub("),
-        LangId::JavaScript => false,
-        LangId::Java | LangId::CSharp | LangId::Php | LangId::Swift | LangId::Kotlin => {
-            !trimmed.contains("private ") && !trimmed.contains("fileprivate ")
-        }
-        LangId::C | LangId::Cpp => {
-            !trimmed.starts_with("static ") && !trimmed.contains(" static ")
-        }
-        LangId::Ruby | LangId::Lua | LangId::Bash => !name.starts_with('_'),
-    }
+    trimmed.starts_with("pub ") || trimmed.starts_with("pub(")
 }
 
-fn extract_super_names(lang: LangId, node: Node, text: &str) -> Vec<String> {
-    let mut bases = Vec::new();
-    let mut cursor = node.walk();
-    for ch in node.children(&mut cursor) {
-        let k = ch.kind();
-        let is_base_clause = matches!(
-            k,
-            "superclass"
-                | "super_interfaces"
-                | "class_heritage"
-                | "base_class_clause"
-                | "base_clause"
-                | "base_list"
-                | "inheritance_specifier"
-                | "delegation_specifiers"
-                | "type_inheritance_clause"
-                | "class_interface_clause"
-        );
-        if is_base_clause {
-            collect_type_names_simple(ch, text, &mut bases);
-        }
-        if lang == LangId::Ruby && k == "superclass" {
-            collect_type_names_simple(ch, text, &mut bases);
-        }
-    }
-    bases
+fn extract_super_names(_lang: LangId, _node: Node, _text: &str) -> Vec<String> {
+    Vec::new()
 }
 
+#[allow(dead_code)]
 fn collect_type_names_simple(node: Node, text: &str, out: &mut Vec<String>) {
     if matches!(
         node.kind(),
@@ -1294,9 +1187,7 @@ fn walk_declarations(
                     fe.import_lines.push(line_txt);
                 }
             }
-            if fe.lang != LangId::Ruby {
-                continue;
-            }
+            continue;
         }
 
         // Unwrap wrappers: JS `export_statement`, C++ `template_declaration`
@@ -1391,10 +1282,9 @@ fn handle_decl_node(
 ) {
     let k = node.kind();
 
-    // Classify declaration kind
-    let sym_kind_opt: Option<&str> = match (fe.lang, k) {
-        // Functions & methods
-        (LangId::Rust, "function_item") => {
+    // Classify Rust declaration kind
+    let sym_kind_opt: Option<&str> = match k {
+        "function_item" => {
             if has_test_attr(fe.lang, outer_node, spec, &fe.content) {
                 Some("test")
             } else if ctx.in_type_container {
@@ -1403,174 +1293,14 @@ fn handle_decl_node(
                 Some("function")
             }
         }
-        (LangId::Rust, "function_signature_item") => Some("method"),
-        (LangId::Rust, "struct_item") => Some("struct"),
-        (LangId::Rust, "enum_item") => Some("enum"),
-        (LangId::Rust, "trait_item") => Some("trait"),
-        (LangId::Rust, "type_item") => Some("type"),
-        (LangId::Rust, "const_item" | "static_item") => Some("const"),
-        (LangId::Rust, "macro_definition") => Some("macro"),
-        (LangId::Rust, "mod_item") if node.child_by_field_name("body").is_some() => Some("module"),
-
-        // JavaScript
-        (LangId::JavaScript, "function_declaration" | "generator_function_declaration") => {
-            Some("function")
-        }
-        (LangId::JavaScript, "class_declaration") => Some("class"),
-        (LangId::JavaScript, "method_definition") => Some("method"),
-        (LangId::JavaScript, "lexical_declaration" | "variable_declaration")
-            if ctx.parent_id.is_none() =>
-        {
-            handle_js_var_decl(fe, spec, node, outer_node, wrapped_export, seen_ids);
-            return;
-        }
-        (LangId::JavaScript, "expression_statement") if ctx.parent_id.is_none() => {
-            handle_js_expr_assign(fe, spec, node, seen_ids);
-            return;
-        }
-
-        // C / C++
-        (LangId::C | LangId::Cpp, "function_definition") => {
-            if ctx.in_type_container {
-                Some("method")
-            } else {
-                Some("function")
-            }
-        }
-        (LangId::C | LangId::Cpp, "struct_specifier")
-            if node.child_by_field_name("body").is_some() =>
-        {
-            Some("struct")
-        }
-        (LangId::Cpp, "class_specifier") if node.child_by_field_name("body").is_some() => {
-            Some("class")
-        }
-        (LangId::C | LangId::Cpp, "enum_specifier")
-            if node.child_by_field_name("body").is_some() =>
-        {
-            Some("enum")
-        }
-        (LangId::C | LangId::Cpp, "type_definition" | "alias_declaration")
-            if ctx.parent_id.is_none() =>
-        {
-            Some("type")
-        }
-
-        // Java
-        (LangId::Java, "class_declaration" | "record_declaration") => Some("class"),
-        (LangId::Java, "interface_declaration" | "annotation_type_declaration") => Some("interface"),
-        (LangId::Java, "enum_declaration") => Some("enum"),
-        (LangId::Java, "method_declaration" | "constructor_declaration") => {
-            if has_test_attr(fe.lang, node, spec, &fe.content) {
-                Some("test")
-            } else {
-                Some("method")
-            }
-        }
-
-        // C#
-        (LangId::CSharp, "class_declaration" | "record_declaration") => Some("class"),
-        (LangId::CSharp, "struct_declaration") => Some("struct"),
-        (LangId::CSharp, "interface_declaration") => Some("interface"),
-        (LangId::CSharp, "enum_declaration") => Some("enum"),
-        (LangId::CSharp, "method_declaration" | "constructor_declaration") => {
-            if has_test_attr(fe.lang, node, spec, &fe.content) {
-                Some("test")
-            } else {
-                Some("method")
-            }
-        }
-
-        // Ruby
-        (LangId::Ruby, "class") => Some("class"),
-        (LangId::Ruby, "module") => Some("module"),
-        (LangId::Ruby, "method" | "singleton_method") => {
-            if ctx.in_type_container {
-                Some("method")
-            } else {
-                Some("function")
-            }
-        }
-
-        // PHP
-        (LangId::Php, "class_declaration") => Some("class"),
-        (LangId::Php, "interface_declaration") => Some("interface"),
-        (LangId::Php, "trait_declaration") => Some("trait"),
-        (LangId::Php, "enum_declaration") => Some("enum"),
-        (LangId::Php, "function_definition") => Some("function"),
-        (LangId::Php, "method_declaration") => Some("method"),
-
-        // Swift (inspect header only, never body!)
-        (LangId::Swift, "class_declaration") => {
-            let hdr = decl_header_slice(node, &fe.content).trim_start();
-            if hdr.starts_with("struct ") || hdr.contains(" struct ") {
-                Some("struct")
-            } else if hdr.starts_with("enum ") || hdr.contains(" enum ") {
-                Some("enum")
-            } else {
-                Some("class")
-            }
-        }
-        (LangId::Swift, "protocol_declaration") => Some("interface"),
-        (LangId::Swift, "function_declaration" | "init_declaration") => {
-            if ctx.in_type_container {
-                Some("method")
-            } else {
-                Some("function")
-            }
-        }
-        (LangId::Swift, "typealias_declaration") => Some("type"),
-
-        // Kotlin (inspect header only, never body!)
-        (LangId::Kotlin, "class_declaration") => {
-            let hdr = decl_header_slice(node, &fe.content).trim_start();
-            if hdr.starts_with("interface ") || hdr.contains(" interface ") {
-                Some("interface")
-            } else if hdr.starts_with("enum ") || hdr.contains(" enum ") {
-                Some("enum")
-            } else {
-                Some("class")
-            }
-        }
-        (LangId::Kotlin, "object_declaration") => Some("class"),
-        (LangId::Kotlin, "function_declaration") => {
-            if has_test_attr(fe.lang, node, spec, &fe.content) {
-                Some("test")
-            } else if ctx.in_type_container {
-                Some("method")
-            } else {
-                Some("function")
-            }
-        }
-        (LangId::Kotlin, "type_alias") => Some("type"),
-
-        // Zig (inspect header up to `{`, never body!)
-        (LangId::Zig, "function_declaration") => {
-            if ctx.in_type_container {
-                Some("method")
-            } else {
-                Some("function")
-            }
-        }
-        (LangId::Zig, "test_declaration") => Some("test"),
-        (LangId::Zig, "variable_declaration") if ctx.parent_id.is_none() => {
-            let raw = node_text(node, &fe.content);
-            let hdr = raw.split('{').next().unwrap_or(raw);
-            if hdr.contains("= struct") || hdr.contains("= packed struct") || hdr.contains("= extern struct") {
-                Some("struct")
-            } else if hdr.contains("= enum") {
-                Some("enum")
-            } else {
-                Some("const")
-            }
-        }
-
-        // Lua
-        (LangId::Lua, "function_declaration") => Some("function"),
-
-        // Bash
-        (LangId::Bash, "function_definition") => Some("function"),
-
+        "function_signature_item" => Some("method"),
+        "struct_item" => Some("struct"),
+        "enum_item" => Some("enum"),
+        "trait_item" => Some("trait"),
+        "type_item" => Some("type"),
+        "const_item" | "static_item" => Some("const"),
+        "macro_definition" => Some("macro"),
+        "mod_item" if node.child_by_field_name("body").is_some() => Some("module"),
         _ => None,
     };
 
@@ -1591,9 +1321,7 @@ fn handle_decl_node(
     }
 
     let exported = is_exported_decl(fe.lang, outer_node, &fe.content, &name, wrapped_export)
-        || (ctx.parent_exported
-            && ((fe.lang == LangId::JavaScript && sym_kind == "method")
-                || (fe.lang == LangId::Rust && sym_kind == "method")));
+        || (ctx.parent_exported && sym_kind == "method");
     let sym_id = register_symbol(
         fe,
         spec,
@@ -1649,15 +1377,15 @@ fn handle_decl_node(
             let child_ctx = WalkCtx {
                 parent_id: Some(&sym_id),
                 parent_name: Some(&qualified_parent),
-                in_type_container: sym_kind != "module" || fe.lang == LangId::Ruby,
-                parent_exported: exported
-                    && (fe.lang == LangId::JavaScript || (fe.lang == LangId::Rust && sym_kind == "trait")),
+                in_type_container: sym_kind != "module",
+                parent_exported: exported && sym_kind == "trait",
             };
             walk_declarations(fe, spec, b, &child_ctx, seen_ids);
         }
     }
 }
 
+#[allow(dead_code)]
 fn handle_js_var_decl(
     fe: &mut FileEntry,
     spec: &LangSpec,
@@ -1716,6 +1444,7 @@ fn handle_js_var_decl(
 /// Extract CommonJS / prototype / object-property function assignments:
 /// `app.use = function use(fn) { ... }`, `Router.prototype.handle = function() { ... }`,
 /// `exports.foo = (...) => { ... }`, `module.exports = function createApp() { ... }`.
+#[allow(dead_code)]
 fn handle_js_expr_assign(
     fe: &mut FileEntry,
     spec: &LangSpec,

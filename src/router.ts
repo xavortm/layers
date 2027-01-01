@@ -14,50 +14,27 @@ import {
 import type { CoverageIndexResult, DynamicCoverageMap } from "./coverage.js";
 import { GoBackend } from "./go-backend.js";
 import type { SymbolIndex } from "./indexer.js";
-import { PythonBackend } from "./py-backend.js";
+import { RustBackend } from "./rust-backend.js";
 import { TsBackend } from "./ts-backend.js";
-import {
-  ALL_UNIVERSAL_LANGUAGES,
-  UniversalBackend,
-  UniversalLanguage,
-  universalLangForPath,
-} from "./universal-backend.js";
 import { CompactDiagnostic, IndexedSymbol, TestRunResult } from "./types.js";
 import { canonicalRoot, createWorkspaceIgnoreMatcher, toPosixRel, WORKSPACE_IGNORED_DIRS } from "./util.js";
 
-export type DetectedLanguage = "typescript" | "go" | "python" | UniversalLanguage;
+export type DetectedLanguage = "typescript" | "go" | "rust";
 
 export function detectWorkspaceLanguages(rootDir: string): DetectedLanguage[] {
   const override = process.env.LAYERS_LANG?.toLowerCase();
   if (override === "go") return ["go"];
-  if (override === "py" || override === "python") return ["python"];
+  if (override === "rs" || override === "rust") return ["rust"];
   if (override === "ts" || override === "typescript") return ["typescript"];
-  if (override && (ALL_UNIVERSAL_LANGUAGES as string[]).includes(override)) {
-    return [override as UniversalLanguage];
-  }
 
   let hasTs = fs.existsSync(path.join(rootDir, "tsconfig.json"));
   let hasGo =
     fs.existsSync(path.join(rootDir, "go.mod")) || fs.existsSync(path.join(rootDir, "go.work"));
-  let hasPy =
-    fs.existsSync(path.join(rootDir, "pyproject.toml")) ||
-    fs.existsSync(path.join(rootDir, "setup.py")) ||
-    fs.existsSync(path.join(rootDir, "setup.cfg")) ||
-    fs.existsSync(path.join(rootDir, "requirements.txt"));
-  const foundUniversal = new Set<UniversalLanguage>();
-
-  if (fs.existsSync(path.join(rootDir, "Cargo.toml"))) foundUniversal.add("rust");
-  if (fs.existsSync(path.join(rootDir, "pom.xml"))) foundUniversal.add("java");
-  if (fs.existsSync(path.join(rootDir, "Gemfile"))) foundUniversal.add("ruby");
-  if (fs.existsSync(path.join(rootDir, "composer.json"))) foundUniversal.add("php");
-  if (fs.existsSync(path.join(rootDir, "Package.swift"))) foundUniversal.add("swift");
-  if (fs.existsSync(path.join(rootDir, "build.zig"))) foundUniversal.add("zig");
+  let hasRust = fs.existsSync(path.join(rootDir, "Cargo.toml"));
 
   // Respect .gitignore and walk broadly (depth <= 8, max 10,000 entries) to detect all languages
   const isIgnored = createWorkspaceIgnoreMatcher(rootDir);
   let visited = 0;
-  let tsFiles = 0;
-  let jsFiles = 0;
   const walk = (dir: string, depth: number) => {
     if (depth > 8 || visited >= 10_000) return;
     let entries: fs.Dirent[];
@@ -78,48 +55,22 @@ export function detectWorkspaceLanguages(rootDir: string): DetectedLanguage[] {
       } else if (e.isFile()) {
         visited++;
         if (e.name.endsWith(".go") || e.name === "go.mod") hasGo = true;
-        else if (e.name.endsWith(".py") || e.name === "pyproject.toml") hasPy = true;
+        else if (e.name.endsWith(".rs") || e.name === "Cargo.toml") hasRust = true;
         else if (
           (/\.(ts|tsx|mts|cts)$/.test(e.name) && !e.name.endsWith(".d.ts")) ||
           e.name === "tsconfig.json"
         ) {
           hasTs = true;
-          tsFiles++;
-        } else {
-          const ul = universalLangForPath(e.name);
-          if (ul) {
-            if (ul === "javascript") jsFiles++;
-            foundUniversal.add(ul);
-          }
         }
       }
     }
   };
   walk(rootDir, 0);
 
-  // Only suppress universal JS backend when tsconfig.json explicitly enables allowJs
-  // (otherwise mixed TS+JS repos would silently drop all .js/.jsx files!).
-  const tsConfigPath = path.join(rootDir, "tsconfig.json");
-  let tsAllowsJs = false;
-  if (fs.existsSync(tsConfigPath)) {
-    try {
-      const rawTsConfig = fs.readFileSync(tsConfigPath, "utf8");
-      tsAllowsJs = /"allowJs"\s*:\s*true\b/.test(rawTsConfig);
-    } catch {
-      tsAllowsJs = false;
-    }
-  }
-  if (tsAllowsJs && tsFiles >= jsFiles) {
-    foundUniversal.delete("javascript");
-  }
-
   const langs: DetectedLanguage[] = [];
   if (hasTs) langs.push("typescript");
   if (hasGo) langs.push("go");
-  if (hasPy) langs.push("python");
-  for (const ul of ALL_UNIVERSAL_LANGUAGES) {
-    if (foundUniversal.has(ul)) langs.push(ul);
-  }
+  if (hasRust) langs.push("rust");
   return langs.length > 0 ? langs : ["typescript"];
 }
 
@@ -141,15 +92,10 @@ export class WorkspaceRouter implements LanguageBackend {
     } else {
       const detected = detectWorkspaceLanguages(this.rootDir);
       const list: LanguageBackend[] = [];
-      const universalLangs: UniversalLanguage[] = [];
       for (const lang of detected) {
         if (lang === "typescript") list.push(new TsBackend(this.rootDir));
         else if (lang === "go") list.push(new GoBackend(this.rootDir));
-        else if (lang === "python") list.push(new PythonBackend(this.rootDir));
-        else universalLangs.push(lang);
-      }
-      if (universalLangs.length > 0) {
-        list.push(new UniversalBackend(this.rootDir, universalLangs));
+        else if (lang === "rust") list.push(new RustBackend(this.rootDir));
       }
       this.backends = list;
     }

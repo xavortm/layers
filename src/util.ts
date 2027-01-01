@@ -119,11 +119,9 @@ const BUILD_STAMP_FILES = [
   "router.js",
   "ts-backend.js",
   "go-backend.js",
-  "py-backend.js",
-  "universal-backend.js",
+  "rust-backend.js",
   "layers-go",
-  "layers-py",
-  "layers-any",
+  "layers-rs",
 ];
 
 /**

@@ -1,5 +1,5 @@
 [workspace]
-members = ["layers-core", "layers-any", "layers-py"]
+members = ["layers-core", "layers-rs"]
 resolver = "2"
 
 [profile.release]

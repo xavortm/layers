@@ -11,7 +11,6 @@ import {
   IndexExtractionResult,
   LanguageBackend,
   PlanEditResult,
-  RenameEditSpan,
   RenamePlan,
   SyntaxCheckResult,
 } from "./backend.js";
@@ -23,173 +22,6 @@ import { canonicalRoot, toPosixRel, WORKSPACE_IGNORED_DIRS } from "./util.js";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
-export type UniversalLanguage =
-  | "rust"
-  | "javascript"
-  | "c"
-  | "cpp"
-  | "java"
-  | "csharp"
-  | "ruby"
-  | "php"
-  | "swift"
-  | "kotlin"
-  | "zig"
-  | "lua"
-  | "bash";
-
-export interface UniversalLangMeta {
-  id: UniversalLanguage;
-  extensions: string[];
-  lineComment: string;
-  configFiles: string[];
-  isTestFile: (relPath: string) => boolean;
-}
-
-export const UNIVERSAL_LANG_META: Record<UniversalLanguage, UniversalLangMeta> = {
-  rust: {
-    id: "rust",
-    extensions: [".rs"],
-    lineComment: "//",
-    configFiles: ["Cargo.toml", "Cargo.lock"],
-    isTestFile: (rel) => {
-      const b = path.posix.basename(rel);
-      return rel.startsWith("tests/") || rel.includes("/tests/") || b.endsWith("_test.rs") || b.startsWith("test_");
-    },
-  },
-  javascript: {
-    id: "javascript",
-    extensions: [".js", ".jsx", ".mjs", ".cjs"],
-    lineComment: "//",
-    configFiles: ["package.json"],
-    isTestFile: (rel) => /\.(test|spec)\.(js|jsx|mjs|cjs)$/.test(rel),
-  },
-  c: {
-    id: "c",
-    extensions: [".c", ".h"],
-    lineComment: "//",
-    configFiles: ["CMakeLists.txt", "Makefile", "meson.build"],
-    isTestFile: (rel) => {
-      const b = path.posix.basename(rel);
-      return b.startsWith("test_") || b.endsWith("_test.c");
-    },
-  },
-  cpp: {
-    id: "cpp",
-    extensions: [".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx"],
-    lineComment: "//",
-    configFiles: ["CMakeLists.txt", "Makefile", "compile_commands.json"],
-    isTestFile: (rel) => {
-      const b = path.posix.basename(rel);
-      return b.startsWith("test_") || /_test\.(cpp|cc|cxx)$/.test(b);
-    },
-  },
-  java: {
-    id: "java",
-    extensions: [".java"],
-    lineComment: "//",
-    configFiles: ["pom.xml", "build.gradle", "build.gradle.kts"],
-    isTestFile: (rel) => {
-      const b = path.posix.basename(rel);
-      return b.endsWith("Test.java") || b.endsWith("Tests.java") || b.startsWith("Test");
-    },
-  },
-  csharp: {
-    id: "csharp",
-    extensions: [".cs"],
-    lineComment: "//",
-    configFiles: ["Directory.Build.props"],
-    isTestFile: (rel) => {
-      const b = path.posix.basename(rel);
-      return b.endsWith("Test.cs") || b.endsWith("Tests.cs");
-    },
-  },
-  ruby: {
-    id: "ruby",
-    extensions: [".rb", ".rake"],
-    lineComment: "#",
-    configFiles: ["Gemfile", "Rakefile"],
-    isTestFile: (rel) => {
-      const b = path.posix.basename(rel);
-      return b.endsWith("_spec.rb") || b.endsWith("_test.rb") || b.startsWith("test_");
-    },
-  },
-  php: {
-    id: "php",
-    extensions: [".php"],
-    lineComment: "//",
-    configFiles: ["composer.json"],
-    isTestFile: (rel) => path.posix.basename(rel).endsWith("Test.php"),
-  },
-  swift: {
-    id: "swift",
-    extensions: [".swift"],
-    lineComment: "//",
-    configFiles: ["Package.swift"],
-    isTestFile: (rel) => {
-      const b = path.posix.basename(rel);
-      return b.endsWith("Tests.swift") || b.endsWith("Test.swift");
-    },
-  },
-  kotlin: {
-    id: "kotlin",
-    extensions: [".kt", ".kts"],
-    lineComment: "//",
-    configFiles: ["build.gradle.kts", "settings.gradle.kts"],
-    isTestFile: (rel) => {
-      const b = path.posix.basename(rel);
-      return b.endsWith("Test.kt") || b.endsWith("Tests.kt");
-    },
-  },
-  zig: {
-    id: "zig",
-    extensions: [".zig"],
-    lineComment: "//",
-    configFiles: ["build.zig", "build.zig.zon"],
-    isTestFile: (rel) => {
-      const b = path.posix.basename(rel);
-      return b.endsWith("_test.zig") || b.startsWith("test_");
-    },
-  },
-  lua: {
-    id: "lua",
-    extensions: [".lua"],
-    lineComment: "--",
-    configFiles: [".luarc.json"],
-    isTestFile: (rel) => {
-      const b = path.posix.basename(rel);
-      return b.endsWith("_spec.lua") || b.endsWith("_test.lua") || b.startsWith("test_");
-    },
-  },
-  bash: {
-    id: "bash",
-    extensions: [".sh", ".bash"],
-    lineComment: "#",
-    configFiles: [],
-    isTestFile: (rel) => {
-      const b = path.posix.basename(rel);
-      return b.startsWith("test_") || b.endsWith("_test.sh");
-    },
-  },
-};
-
-export const ALL_UNIVERSAL_LANGUAGES: UniversalLanguage[] = Object.keys(
-  UNIVERSAL_LANG_META
-) as UniversalLanguage[];
-
-export function universalLangForPath(filePath: string): UniversalLanguage | undefined {
-  const lower = filePath.toLowerCase();
-  const dot = lower.lastIndexOf(".");
-  if (dot < 0) return undefined;
-  const ext = lower.slice(dot);
-  for (const lang of ALL_UNIVERSAL_LANGUAGES) {
-    if (UNIVERSAL_LANG_META[lang].extensions.includes(ext)) {
-      return lang;
-    }
-  }
-  return undefined;
-}
 
 function getLatestRustSourceMtime(dirs: string[], rootFiles: string[]): number {
   let latest = 0;
@@ -237,16 +69,16 @@ function atomicCopyFile(src: string, dst: string): void {
   }
 }
 
-function ensureUniversalBinary(): string {
+function ensureRustBinary(): string {
   const ext = process.platform === "win32" ? ".exe" : "";
-  const distBin = path.join(__dirname, `layers-any${ext}`);
-  const cacheBin = path.join(os.homedir(), ".cache", "layers", `layers-any${ext}`);
+  const distBin = path.join(__dirname, `layers-rs${ext}`);
+  const cacheBin = path.join(os.homedir(), ".cache", "layers", `layers-rs${ext}`);
   const rustWsDir = path.resolve(__dirname, "../rust");
-  const rustAnyDir = path.join(rustWsDir, "layers-any");
+  const rustRsDir = path.join(rustWsDir, "layers-rs");
   const rustCoreDir = path.join(rustWsDir, "layers-core");
-  const latestSrcMtime = fs.existsSync(rustAnyDir)
+  const latestSrcMtime = fs.existsSync(rustRsDir)
     ? getLatestRustSourceMtime(
-        [rustAnyDir, rustCoreDir],
+        [rustRsDir, rustCoreDir],
         [path.join(rustWsDir, "Cargo.toml"), path.join(rustWsDir, "Cargo.lock")]
       )
     : 0;
@@ -260,19 +92,19 @@ function ensureUniversalBinary(): string {
     }
   }
 
-  if (!fs.existsSync(rustAnyDir)) {
+  if (!fs.existsSync(rustRsDir)) {
     if (fs.existsSync(distBin)) return distBin;
     if (fs.existsSync(cacheBin)) return cacheBin;
-    throw new Error(`layers-any source directory not found at ${rustAnyDir}`);
+    throw new Error(`layers-rs source directory not found at ${rustRsDir}`);
   }
 
   try {
-    execFileSync("cargo", ["build", "--release", "-p", "layers-any"], {
+    execFileSync("cargo", ["build", "--release", "-p", "layers-rs"], {
       cwd: rustWsDir,
       stdio: "pipe",
       timeout: 300_000,
     });
-    const builtBin = path.join(rustWsDir, "target", "release", `layers-any${ext}`);
+    const builtBin = path.join(rustWsDir, "target", "release", `layers-rs${ext}`);
     for (const target of [distBin, cacheBin]) {
       try {
         atomicCopyFile(builtBin, target);
@@ -289,24 +121,17 @@ function ensureUniversalBinary(): string {
   }
 }
 
-export class UniversalBackend implements LanguageBackend {
-  readonly language: string;
-  readonly languages: string[];
+export class RustBackend implements LanguageBackend {
+  readonly language = "rust";
+  readonly languages = ["rust"];
   readonly rootDir: string;
-  private readonly activeSet: Set<UniversalLanguage>;
   private rpc: StdioJsonRpcClient;
   private projectFilesSet?: Set<string>;
 
-  constructor(rootDir: string, activeLangs: UniversalLanguage[]) {
+  constructor(rootDir: string) {
     this.rootDir = canonicalRoot(rootDir);
-    const unique = Array.from(new Set(activeLangs));
-    this.activeSet = new Set(unique);
-    this.languages = unique;
-    this.language = unique.length === 1 ? unique[0] : "polyglot";
-
-    const binPath = ensureUniversalBinary();
-    const args = [this.rootDir, unique.join(",")];
-    this.rpc = new StdioJsonRpcClient(binPath, args, "layers-any");
+    const binPath = ensureRustBinary();
+    this.rpc = new StdioJsonRpcClient(binPath, [this.rootDir, "rust"], "layers-rs");
   }
 
   async getProjectFiles(): Promise<string[]> {
@@ -325,8 +150,7 @@ export class UniversalBackend implements LanguageBackend {
   }
 
   ownsFile(absPathOrRel: string): boolean {
-    const lang = universalLangForPath(absPathOrRel);
-    return !!lang && this.activeSet.has(lang);
+    return absPathOrRel.toLowerCase().endsWith(".rs");
   }
 
   getFileText(absPath: string): string | undefined {
@@ -363,33 +187,19 @@ export class UniversalBackend implements LanguageBackend {
 
   isConfigFile(relPath: string): boolean {
     const base = path.posix.basename(relPath);
-    if (base.endsWith(".csproj") || base.endsWith(".sln") || base.endsWith(".gemspec")) {
-      return this.activeSet.has("csharp") || this.activeSet.has("ruby");
-    }
-    for (const lang of this.activeSet) {
-      if (UNIVERSAL_LANG_META[lang].configFiles.includes(base)) return true;
-    }
-    return false;
+    return base === "Cargo.toml" || base === "Cargo.lock";
   }
 
   isTestFile(relPath: string): boolean {
-    const lang = universalLangForPath(relPath);
-    if (!lang || !this.activeSet.has(lang)) return false;
+    if (!this.ownsFile(relPath)) return false;
     const lower = relPath.toLowerCase();
-    if (
+    const b = path.posix.basename(lower);
+    return (
       lower.startsWith("tests/") ||
-      lower.startsWith("test/") ||
       lower.includes("/tests/") ||
-      lower.includes("/test/") ||
-      lower.includes("/__tests__/") ||
-      lower.includes(".tests/") ||
-      lower.includes("/jvmtest/") ||
-      lower.includes("/commontest/") ||
-      lower.includes("/androidtest/")
-    ) {
-      return true;
-    }
-    return UNIVERSAL_LANG_META[lang].isTestFile(relPath);
+      b.endsWith("_test.rs") ||
+      b.startsWith("test_")
+    );
   }
 
   discoverTestFiles(): string[] {
@@ -417,9 +227,8 @@ export class UniversalBackend implements LanguageBackend {
     return out;
   }
 
-  getLineCommentPrefix(relPath: string): string {
-    const lang = universalLangForPath(relPath);
-    return lang ? UNIVERSAL_LANG_META[lang].lineComment : "//";
+  getLineCommentPrefix(_relPath: string): string {
+    return "//";
   }
 
   async extractAll(): Promise<IndexExtractionResult> {
@@ -483,7 +292,7 @@ export class UniversalBackend implements LanguageBackend {
     _index: SymbolIndex,
     limit: number
   ): Promise<string[]> {
-    if (!["interface", "trait", "class", "struct"].includes(sym.kind)) return [];
+    if (!["trait", "struct", "enum"].includes(sym.kind)) return [];
     const res = await this.rpc.call<{ ids: string[] }>("find_implementations", {
       symbolId: sym.id,
       limit,
@@ -526,7 +335,7 @@ export class UniversalBackend implements LanguageBackend {
   }
 
   isValidIdentifier(name: string): boolean {
-    return /^[A-Za-z_$][A-Za-z0-9_$?!]*$/.test(name);
+    return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
   }
 
   async planAutoImports(_touchedAbs: string[]): Promise<AutoImportPlan> {
@@ -544,12 +353,10 @@ export class UniversalBackend implements LanguageBackend {
     const diags: CompactDiagnostic[] = [...(res.diagnostics ?? [])];
     let truncated = !!res.truncated;
 
-    // For Rust crates with Cargo.toml, run `cargo check --message-format=json` to surface
-    // real compiler & borrow-checker diagnostics (skip if Tree-sitter already found syntax errors).
-    const rustFiles = owned.filter((f) => f.toLowerCase().endsWith(".rs"));
-    if (rustFiles.length > 0 && diags.length === 0) {
+    // Run `cargo check --tests --message-format=json` for real compiler & borrow-checker diagnostics
+    if (diags.length === 0) {
       const cargoRoots = new Set<string>();
-      for (const rf of rustFiles) {
+      for (const rf of owned) {
         const cr = findCargoRoot(path.dirname(rf), this.rootDir);
         if (cr) cargoRoots.add(cr);
       }
@@ -568,11 +375,11 @@ export class UniversalBackend implements LanguageBackend {
     return { diagnostics: diags, truncated };
   }
 
-  async computeRename(sym: IndexedSymbol, _newName: string): Promise<RenamePlan> {
-    const lang = universalLangForPath(sym.file) ?? "universal";
+  async computeRename(_sym: IndexedSymbol, _newName: string): Promise<RenamePlan> {
     return {
       ok: false,
-      error: `Semantic rename is disabled for Tree-sitter-only language '${lang}' to prevent text-based corruption of struct fields and shadowed locals. Compiler-backed rename is supported for TypeScript, Go, and Python.`,
+      error:
+        "Semantic rename is disabled for Rust (Tree-sitter-only) to prevent text-based corruption of struct fields and shadowed locals. Compiler-backed rename is supported for TypeScript and Go.",
       totalLocations: 0,
       editsByFile: new Map(),
     };
@@ -585,87 +392,41 @@ export class UniversalBackend implements LanguageBackend {
     _index: SymbolIndex,
     _coverage: DynamicCoverageMap
   ): Promise<TestRunResult> {
-    const langsToTest = new Set<UniversalLanguage>();
-    if (mode === "tests_all") {
-      for (const l of this.activeSet) langsToTest.add(l);
-    } else {
-      for (const abs of touchedAbs) {
-        const l = universalLangForPath(abs);
-        if (l && this.activeSet.has(l)) langsToTest.add(l);
-      }
+    const rustFiles = touchedAbs.filter((f) => this.ownsFile(f));
+    const cargoRoots = new Set<string>();
+    for (const rf of rustFiles) {
+      const cr = findCargoRoot(path.dirname(rf), this.rootDir);
+      if (cr) cargoRoots.add(cr);
     }
-
-    const results: TestRunResult[] = [];
-
-    if (langsToTest.has("rust")) {
-      const rustFiles = touchedAbs.filter((f) => f.toLowerCase().endsWith(".rs"));
-      const cargoRoots = new Set<string>();
-      for (const rf of rustFiles) {
-        const cr = findCargoRoot(path.dirname(rf), this.rootDir);
-        if (cr) cargoRoots.add(cr);
-      }
-      if (cargoRoots.size === 0) {
-        const cr = findCargoRoot(this.rootDir, this.rootDir);
-        if (cr) {
-          cargoRoots.add(cr);
-        } else {
-          for (const nested of discoverNestedCargoRoots(this.rootDir)) {
-            cargoRoots.add(nested);
-          }
+    if (cargoRoots.size === 0) {
+      const cr = findCargoRoot(this.rootDir, this.rootDir);
+      if (cr) {
+        cargoRoots.add(cr);
+      } else {
+        for (const nested of discoverNestedCargoRoots(this.rootDir)) {
+          cargoRoots.add(nested);
         }
       }
-      if (cargoRoots.size > 0) {
-        const rustResults = await Promise.all(
-          Array.from(cargoRoots).map((cr) => runCargoTests(cr, mode))
-        );
-        results.push(...rustResults);
-      }
     }
-
-    if (langsToTest.has("javascript")) {
-      const testFiles = this.discoverTestFiles().filter((f) => universalLangForPath(f) === "javascript");
-      if (testFiles.length > 0) {
-        results.push(await runNodeJsTests(this.rootDir, testFiles, mode));
-      }
-    }
-
-    if (langsToTest.has("zig")) {
-      const zigFiles = touchedAbs.filter((f) => f.endsWith(".zig"));
-      const target = zigFiles[0] ?? this.discoverTestFiles().find((f) => f.endsWith(".zig"));
-      if (target) {
-        results.push(
-          await runSimpleCommand("zig", ["test", target], this.rootDir, `zig test (${path.basename(target)})`)
-        );
-      }
-    }
-
-    if (langsToTest.has("bash")) {
-      const shFiles = touchedAbs.filter((f) => f.endsWith(".sh") || f.endsWith(".bash"));
-      if (shFiles.length > 0) {
-        results.push(
-          await runSimpleCommand("bash", ["-n", ...shFiles], this.rootDir, `bash -n (${shFiles.length} files)`)
-        );
-      }
-    }
-
-    if (results.length === 1) {
-      return results[0];
-    }
-    if (results.length > 1) {
+    if (cargoRoots.size === 0) {
       return {
-        test_scope: results.map((r) => r.test_scope).join(" | "),
-        passed: results.every((r) => r.passed),
-        summary: results.map((r) => r.summary).join(" | "),
-        failures: results.flatMap((r) => r.failures).slice(0, 25),
+        test_scope: `${mode} (rust)`,
+        passed: false,
+        unverified: true,
+        summary: "No Cargo.toml found; Rust tests were not executed",
+        failures: [],
       };
     }
 
+    const results = await Promise.all(
+      Array.from(cargoRoots).map((cr) => runCargoTests(cr, mode))
+    );
+    if (results.length === 1) return results[0];
     return {
-      test_scope: `${mode} (${Array.from(langsToTest).join(", ") || "none"})`,
-      passed: false,
-      unverified: true,
-      summary: "No configured native test runner matched; tests were not executed (syntax-only)",
-      failures: [],
+      test_scope: results.map((r) => r.test_scope).join(" | "),
+      passed: results.every((r) => r.passed),
+      summary: results.map((r) => r.summary).join(" | "),
+      failures: results.flatMap((r) => r.failures).slice(0, 25),
     };
   }
 
@@ -678,7 +439,7 @@ export class UniversalBackend implements LanguageBackend {
       test_files_indexed: 0,
       symbols_covered: 0,
       duration_ms: 0,
-      note: `Dynamic coverage indexing is not enabled for universal languages (${this.languages.join(", ")}); using static graph test links`,
+      note: "Dynamic coverage indexing is not enabled for Rust; using static graph & inline #[cfg(test)] links",
     };
   }
 }
@@ -712,7 +473,6 @@ function discoverNestedCargoRoots(workspaceRoot: string): string[] {
       if (fs.existsSync(path.join(full, ".git"))) continue;
       if (fs.existsSync(path.join(full, "Cargo.toml"))) {
         roots.push(full);
-        // Stop descending into workspace members if this is a Cargo root
         continue;
       }
       walk(full, depth + 1);
@@ -725,7 +485,6 @@ function discoverNestedCargoRoots(workspaceRoot: string): string[] {
 function resolveCargoSpanFile(cargoRoot: string, workspaceRoot: string, fileName: string): string {
   const direct = path.resolve(cargoRoot, fileName);
   if (fs.existsSync(direct)) return direct;
-  // Cargo workspace messages report `file_name` relative to the workspace Cargo.toml
   let cur = path.dirname(cargoRoot);
   const wsRoot = path.resolve(workspaceRoot);
   while (cur.startsWith(wsRoot)) {
@@ -841,62 +600,6 @@ async function runCargoTests(cargoRoot: string, mode: "tests" | "tests_all"): Pr
       passed: false,
       summary,
       failures: failures.length > 0 ? failures : [e.message ?? "cargo test failed"],
-    };
-  }
-}
-
-async function runNodeJsTests(
-  rootDir: string,
-  testFiles: string[],
-  mode: "tests" | "tests_all"
-): Promise<TestRunResult> {
-  const scope = `${mode} (${testFiles.length} JS test file${testFiles.length > 1 ? "s" : ""})`;
-  try {
-    const { stdout } = await execFileAsync(process.execPath, ["--test", ...testFiles], {
-      cwd: rootDir,
-      timeout: 90_000,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    const summary =
-      stdout
-        .split("\n")
-        .map((l) => l.trim())
-        .filter((l) => l.startsWith("ℹ pass") || l.startsWith("ℹ tests"))
-        .join(" | ") || "node --test passed";
-    return { test_scope: scope, passed: true, summary, failures: [] };
-  } catch (err: unknown) {
-    const e = err as { stdout?: string; stderr?: string; message?: string };
-    const combined = `${e.stdout ?? ""}\n${e.stderr ?? ""}`;
-    const failures = combined
-      .split("\n")
-      .filter((l) => /✖|AssertionError|Error:/.test(l))
-      .slice(0, 25);
-    return {
-      test_scope: scope,
-      passed: false,
-      summary: "node --test failed",
-      failures: failures.length > 0 ? failures : [e.message ?? "node --test failed"],
-    };
-  }
-}
-
-async function runSimpleCommand(
-  cmd: string,
-  args: string[],
-  cwd: string,
-  scope: string
-): Promise<TestRunResult> {
-  try {
-    await execFileAsync(cmd, args, { cwd, timeout: 60_000, maxBuffer: 4 * 1024 * 1024 });
-    return { test_scope: scope, passed: true, summary: `${cmd} passed`, failures: [] };
-  } catch (err: unknown) {
-    const e = err as { stdout?: string; stderr?: string; message?: string };
-    const combined = `${e.stdout ?? ""}\n${e.stderr ?? ""}`.trim();
-    return {
-      test_scope: scope,
-      passed: false,
-      summary: `${cmd} failed`,
-      failures: combined ? combined.split("\n").slice(0, 25) : [e.message ?? `${cmd} failed`],
     };
   }
 }

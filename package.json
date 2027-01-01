@@ -2,7 +2,7 @@
   "name": "layers",
   "version": "0.2.0",
   "license": "MIT",
-  "description": "Hot multi-language daemon (layersd) + scoped working slices + post-edit verification for LLM coding (Tier 1: TypeScript, Go, Rust)",
+  "description": "Hot TypeScript, Go, and Rust daemon (layersd) + scoped working slices + post-edit verification for LLM coding",
   "type": "module",
   "bin": {
     "layers": "./dist/cli.js",
@@ -10,10 +10,9 @@
     "layers-mcp": "./dist/mcp-server.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && npm run build:go && npm run build:py && npm run build:any",
+    "build": "tsc -p tsconfig.json && npm run build:go && npm run build:rs",
     "build:go": "cd go/layers-go && go build -o ../../dist/layers-go .",
-    "build:py": "cd rust && cargo build --release -p layers-py && node -e \"const fs=require('fs'),ext=process.platform==='win32'?'.exe':'',dst='../dist/layers-py'+ext,tmp=dst+'.'+process.pid+'.tmp';fs.mkdirSync('../dist',{recursive:true});fs.copyFileSync('target/release/layers-py'+ext,tmp);fs.renameSync(tmp,dst)\"",
-    "build:any": "cd rust && cargo build --release -p layers-any && node -e \"const fs=require('fs'),ext=process.platform==='win32'?'.exe':'',dst='../dist/layers-any'+ext,tmp=dst+'.'+process.pid+'.tmp';fs.mkdirSync('../dist',{recursive:true});fs.copyFileSync('target/release/layers-any'+ext,tmp);fs.renameSync(tmp,dst)\"",
+    "build:rs": "cd rust && cargo build --release -p layers-rs && node -e \"const fs=require('fs'),ext=process.platform==='win32'?'.exe':'',dst='../dist/layers-rs'+ext,tmp=dst+'.'+process.pid+'.tmp';fs.mkdirSync('../dist',{recursive:true});fs.copyFileSync('target/release/layers-rs'+ext,tmp);fs.renameSync(tmp,dst)\"",
     "test": "node --test test/*.test.mjs",
     "test:rust": "cd rust && cargo test --workspace",
     "typecheck": "tsc --noEmit"

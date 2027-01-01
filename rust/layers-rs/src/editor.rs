@@ -390,34 +390,6 @@ pub fn plan_create(
         let container_slice = text.get(anchor_start_b..anchor_end_b).unwrap_or("");
 
         let insert_b = match block_style {
-            BlockStyle::EndKeyword => {
-                // Use Tree-sitter to find the exact closing `end` token of the Ruby/Lua container
-                let ts_close = lang_opt
-                    .and_then(|l| parse_tree(l, text))
-                    .and_then(|tree| {
-                        find_container_close_token(
-                            tree.root_node(),
-                            anchor_start_b,
-                            anchor_end_b,
-                            "end",
-                        )
-                    });
-                if let Some(end_kw_abs) = ts_close {
-                    let end_line = smap.byte_to_line(end_kw_abs);
-                    let ls = smap.line_start_byte(end_line, text.len());
-                    if text.get(ls..end_kw_abs).map(|s| s.trim().is_empty()).unwrap_or(false) {
-                        ls
-                    } else {
-                        end_kw_abs
-                    }
-                } else {
-                    return PlanEditResult {
-                        ok: false,
-                        error: Some("Could not find closing `end` for inside: create".to_string()),
-                        edits: Vec::new(),
-                    };
-                }
-            }
             BlockStyle::Brace => {
                 let ts_close = lang_opt
                     .and_then(|l| parse_tree(l, text))
@@ -591,7 +563,6 @@ pub fn compute_rename(ws: &UniversalWorkspace, symbol_id: &str, new_name: &str) 
         };
     };
     let target_lang = def_fe.lang;
-    let is_c_fam = matches!(target_lang, LangId::C | LangId::Cpp);
     let def_stem = file_stem(&def_fe.rel_path);
     let def_dir = dir_of(&def_fe.rel_path);
 
@@ -625,18 +596,13 @@ pub fn compute_rename(ws: &UniversalWorkspace, symbol_id: &str, new_name: &str) 
     // - Exported methods only scan files that reference the parent/implementing type or import the defining module.
     // - Exported top-level symbols only scan files that import the symbol/module (or share directory/package
     //   in languages with implicit package-level visibility) and do NOT define a conflicting top-level symbol.
-    let implicit_same_dir_vis = matches!(
-        target_lang,
-        LangId::Java | LangId::CSharp | LangId::Swift | LangId::Kotlin | LangId::C | LangId::Cpp
-    );
+    let implicit_same_dir_vis = false;
 
     let candidate_files: Vec<&String> = ws
         .files
         .iter()
         .filter(|(rel, fe)| {
-            let lang_ok =
-                fe.lang == target_lang || (is_c_fam && matches!(fe.lang, LangId::C | LangId::Cpp));
-            if !lang_ok || !fe.content.contains(old_name) {
+            if fe.lang != target_lang || !fe.content.contains(old_name) {
                 return false;
             }
             if *rel == &def_fe.rel_path {
@@ -743,28 +709,6 @@ mod tests {
     }
 
     #[test]
-    fn ruby_plan_create_inside_ignores_end_substrings() {
-        let src = "class Order\n  def send_mail\n    # end of mail\n    \"append\"\n  end\nend\n";
-        let res = plan_create(
-            "order.rb",
-            src,
-            "inside:order.rb::Order",
-            true,
-            0,
-            src.trim_end().len(),
-            0,
-            "def total\n  42\nend",
-        );
-        assert!(res.ok, "plan_create failed: {:?}", res.error);
-        let edit = &res.edits[0];
-        let mut updated = src.to_string();
-        updated.replace_range(edit.start..edit.end, &edit.replacement);
-        let syntax = validate_syntax("order.rb", &updated);
-        assert!(syntax.ok, "Invalid Ruby after create inside:\n{}", updated);
-        assert!(updated.contains("  def total\n    42\n  end"));
-    }
-
-    #[test]
     fn plan_create_after_does_not_turn_spaces_into_tabs() {
         let src = "let tab_str = \"\\t\t\";\n\n    fn first() {}\n";
         let start = src.find("fn first").unwrap();
@@ -847,47 +791,22 @@ mod tests {
     }
 
     #[test]
-    fn deleted_file_is_evicted_and_polyglot_impls_isolated() {
-        let dir = make_temp_dir("delete_poly");
+    fn deleted_file_is_evicted_and_nested_brace_inside_works() {
+        let dir = make_temp_dir("delete_nested");
         let rs_path = dir.join("store.rs");
         fs::write(&rs_path, "pub trait Store {}\n").unwrap();
-        fs::write(
-            dir.join("Store.java"),
-            "public class JavaStore implements Store {}\n",
-        )
-        .unwrap();
 
         let mut ws = UniversalWorkspace::new(dir.to_str().unwrap(), HashSet::new());
-        // Rust Store must NOT match Java JavaStore!
-        let impls = ws.find_implementations("store.rs::Store", 5);
-        assert!(impls.is_empty(), "Polyglot impls leaked across languages: {:?}", impls);
+        assert!(ws.files.contains_key("store.rs"));
 
-        // Delete file and notify
         fs::remove_file(&rs_path).unwrap();
         ws.notify_file_changed(rs_path.to_str().unwrap(), None);
         assert!(!ws.files.contains_key("store.rs"), "Deleted file was not evicted");
 
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn csharp_file_scoped_namespace_plan_import_and_nested_brace_inside() {
-        let cs = "namespace MyApp;\n\nclass Foo {}\n";
-        let res = plan_import("App.cs", cs, "using System;");
-        assert!(res.ok);
-        let mut updated = cs.to_string();
-        let e = &res.edits[0];
-        updated.replace_range(e.start..e.end, &e.replacement);
-        assert!(
-            updated.find("using System;").unwrap() < updated.find("class Foo").unwrap(),
-            "using must be inserted before class Foo:\n{}",
-            updated
-        );
-
         // Adjacent closing braces: `mod outer { struct Inner {}}`
         let rs = "mod outer { struct Inner {}}";
         let inner_s = rs.find("struct Inner").unwrap();
-        let inner_e = rs.find("}}").unwrap() + 1; // ends right after Inner's `}`
+        let inner_e = rs.find("}}").unwrap() + 1;
         let cr = plan_create(
             "lib.rs",
             rs,
@@ -908,92 +827,7 @@ mod tests {
             updated_rs
         );
         assert!(validate_syntax("lib.rs", &updated_rs).ok, "invalid Rust:\n{}", updated_rs);
-    }
 
-    #[test]
-    fn swift_and_kotlin_header_classification_ignores_body_keywords() {
-        let dir = make_temp_dir("swift_kt");
-        fs::write(
-            dir.join("App.kt"),
-            "class MyService {\n    val note = \"implements interface Foo\"\n}\n",
-        )
-        .unwrap();
-        fs::write(
-            dir.join("App.swift"),
-            "class MyView {\n    let s = \"a struct helper\"\n}\n",
-        )
-        .unwrap();
-
-        let ws = UniversalWorkspace::new(dir.to_str().unwrap(), HashSet::new());
-        assert_eq!(ws.get_symbol("App.kt::MyService").unwrap().kind, "class");
-        assert_eq!(ws.get_symbol("App.swift::MyView").unwrap().kind, "class");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn differential_syntax_validation_allows_clean_edits_and_rejects_new_errors() {
-        let dir = make_temp_dir("diff_syntax");
-        let orig = "public abstract partial class JToken : IJEnumerable<JToken>\n#if HAVE_ICLONEABLE\n    , ICloneable\n#endif\n{\n    public static bool DeepEquals(int a, int b) {\n        return a == b;\n    }\n}\n";
-        let fpath = dir.join("JToken.cs");
-        fs::write(&fpath, orig).unwrap();
-
-        let ws = UniversalWorkspace::new(
-            dir.to_str().unwrap(),
-            [LangId::CSharp].into_iter().collect(),
-        );
-        let good_edit = orig.replace("return a == b;", "// check\n        return a == b;");
-        let ok_res = validate_syntax_in_workspace(&ws, fpath.to_str().unwrap(), &good_edit);
-        assert!(ok_res.ok, "Valid edit should pass differential syntax check: {:?}", ok_res.message);
-
-        let bad_edit = orig.replace("return a == b;", "return a == ;;; {{{");
-        let bad_res = validate_syntax_in_workspace(&ws, fpath.to_str().unwrap(), &bad_edit);
-        assert!(!bad_res.ok, "New syntax error must still be rejected");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn js_commonjs_and_kotlin_nested_class_and_rename() {
-        let dir = make_temp_dir("js_kt");
-        let js_src = "const router = require('router');\nconst app = module.exports = {};\napp.use = function use(fn) { return fn; };\nRouter.prototype.handle = function handle(req) { return req; };\n";
-        fs::write(dir.join("application.js"), js_src).unwrap();
-
-        let kt_src = "class HttpUrl {\n  fun newBuilder(): Builder = Builder()\n  class Builder {\n    fun parse(input: String): Builder = this\n  }\n}\nfun make(u: HttpUrl) = u.newBuilder()\n";
-        fs::write(dir.join("HttpUrl.kt"), kt_src).unwrap();
-
-        let ws = UniversalWorkspace::new(
-            dir.to_str().unwrap(),
-            [LangId::JavaScript, LangId::Kotlin].into_iter().collect(),
-        );
-
-        let js_syms = &ws.files["application.js"].symbols;
-        assert!(
-            js_syms.iter().any(|s| s.name == "app.use" && s.kind == "method"),
-            "Expected app.use method, got: {:?}",
-            js_syms.iter().map(|s| &s.name).collect::<Vec<_>>()
-        );
-        assert!(
-            js_syms.iter().any(|s| s.name == "Router.handle" && s.kind == "method"),
-            "Expected Router.handle method"
-        );
-        assert!(
-            !js_syms.iter().any(|s| s.name == "router"),
-            "require() should be treated as import, not symbol"
-        );
-
-        let kt_syms = &ws.files["HttpUrl.kt"].symbols;
-        assert!(
-            kt_syms.iter().any(|s| s.id == "HttpUrl.kt::HttpUrl.Builder.parse"),
-            "Expected qualified nested class method ID, got: {:?}",
-            kt_syms.iter().map(|s| &s.id).collect::<Vec<_>>()
-        );
-        let ren = compute_rename(&ws, "HttpUrl.kt::HttpUrl.newBuilder", "toBuilder");
-        assert!(ren.ok);
-        assert!(
-            ren.total_locations >= 2,
-            "Expected Kotlin rename to find >=2 locations, got {}",
-            ren.total_locations
-        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

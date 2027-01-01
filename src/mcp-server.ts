@@ -34,7 +34,7 @@ const TOOLS = [
   {
     name: "layers_slice",
     description:
-      "Token-budgeted working slice of connected symbols (Tier 1: TypeScript, Go, Rust; plus Beta Tree-sitter/Python support): returns editable bodies, enclosing scope, types, callee contracts, linked tests, and caller summaries in one shot. Best for >=500 LOC files or multi-file tasks; skip for small single-file edits (<400 LOC).",
+      "Token-budgeted working slice of connected symbols (TypeScript, Go, Rust): returns editable bodies, enclosing scope, types, callee contracts, linked tests (with line counts & tails), and caller summaries in one shot. Best for >=500 LOC files or multi-file tasks; skip for small single-file edits (<400 LOC).",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -115,15 +115,19 @@ const TOOLS = [
           items: { type: "number" },
           minItems: 2,
           maxItems: 2,
-          description: "1-indexed inclusive [startLine, endLine] range for mode='raw'",
+          description: "1-indexed inclusive [startLine, endLine] range for mode='raw' (negative values count from EOF, e.g. [-50, -1] for last 50 lines)",
         },
         query: {
           type: "string",
-          description: "Case-insensitive substring search pattern for mode='grep'",
+          description: "Case-insensitive substring or regex search pattern for mode='grep'",
         },
         glob: {
           type: "string",
           description: "Optional file glob filter for mode='grep' (e.g. 'src/**/*.ts' or 'crates/printer/**')",
+        },
+        context: {
+          type: "number",
+          description: "Surrounding verbatim context lines for mode='grep' (default: auto 2 when <=10 matches, 0 otherwise; max 5)",
         },
         from: {
           type: "string",
@@ -195,7 +199,7 @@ const TOOLS = [
   {
     name: "layers_apply",
     description:
-      "Optional batched AST-addressed edit engine (prefer op='patch') with syntax validation, auto-imports (TS/Go/Py), incremental typecheck, optional tests, and broken-caller expansion. Native edit_file + layers_verify is also supported.",
+      "Optional batched AST-addressed edit engine (prefer op='patch') with syntax validation, auto-imports (TS/Go), incremental typecheck, optional tests, and broken-caller expansion. Native edit_file + layers_verify is also supported.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -267,7 +271,7 @@ const TOOLS = [
         },
         auto_imports: {
           type: "boolean",
-          description: "Automatically add missing imports for TS/Go/Python (default true)",
+          description: "Automatically add missing imports for TS/Go (default true)",
         },
         verify: {
           type: "string",
@@ -289,7 +293,7 @@ const TOOLS = [
   {
     name: "layers_refactor",
     description:
-      "Compiler-grade multi-file symbol rename on CPU (supported for TypeScript, Go, and Python; disabled for Tree-sitter-only languages to prevent unsafe text corruption).",
+      "Compiler-grade multi-file symbol rename on CPU (TypeScript and Go; disabled for Rust to prevent unsafe text-based corruption).",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -338,7 +342,7 @@ const TOOLS = [
   {
     name: "layers_index_tests",
     description:
-      "Build dynamic symbol -> test map via V8 coverage (TS), go test -coverprofile (Go), or sys.settrace (Python) so targeted verify='tests' catches indirect integration tests.",
+      "Build dynamic symbol -> test map via V8 coverage (TS) or go test -coverprofile (Go) so targeted verify='tests' catches indirect integration tests.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,

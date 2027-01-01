@@ -198,141 +198,8 @@ describe("layers Universal Rust Tree-sitter support (13 languages)", () => {
     assert.equal(testRun.passed, true, `cargo test failed: ${JSON.stringify(testRun)}`);
   });
 
-  it("supports Java, C#, C/C++, Ruby, Lua, PHP, Swift, Kotlin, Zig, JavaScript, and Bash", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "layers-all12-test-"));
-    tempDirs.push(dir);
-
-    // C & C++
-    fs.writeFileSync(
-      path.join(dir, "math.h"),
-      `struct Vec2 {\n    int x;\n    int y;\n};\n\nint add_ints(int a, int b) {\n    return a + b;\n}\n`
-    );
-    fs.writeFileSync(
-      path.join(dir, "engine.cpp"),
-      `#include "math.h"\n\nclass Engine {\npublic:\n    int compute(int v) {\n        return add_ints(v, 1);\n    }\n};\n`
-    );
-
-    // Java
-    fs.writeFileSync(
-      path.join(dir, "Greeter.java"),
-      `public interface Greeter {\n    String greet(String name);\n}\n\npublic class SimpleGreeter implements Greeter {\n    public String greet(String name) {\n        return "hi " + name;\n    }\n}\n`
-    );
-
-    // C#
-    fs.writeFileSync(
-      path.join(dir, "Billing.cs"),
-      `public class InvoiceService {\n    public int Total(int x) {\n        return x * 2;\n    }\n}\n`
-    );
-
-    // Ruby (end-delimited!)
-    fs.writeFileSync(
-      path.join(dir, "order.rb"),
-      `class Order\n  def initialize(amount)\n    @amount = amount\n  end\n\n  def total\n    @amount + 5\n  end\nend\n`
-    );
-
-    // Lua (-- comments, end-delimited!)
-    fs.writeFileSync(
-      path.join(dir, "calc.lua"),
-      `-- Adds two numbers\nfunction add_lua(a, b)\n  return a + b\nend\n`
-    );
-
-    // PHP
-    fs.writeFileSync(
-      path.join(dir, "Cart.php"),
-      `<?php\nclass Cart {\n    public function countItems(): int {\n        return 3;\n    }\n}\n`
-    );
-
-    // Swift
-    fs.writeFileSync(
-      path.join(dir, "Wallet.swift"),
-      `protocol Payable {\n    func pay(amount: Int) -> Bool\n}\n\nstruct Wallet: Payable {\n    func pay(amount: Int) -> Bool {\n        return amount > 0\n    }\n}\n`
-    );
-
-    // Kotlin
-    fs.writeFileSync(
-      path.join(dir, "Router.kt"),
-      `class Router {\n    fun dispatch(path: String): Int {\n        return path.length\n    }\n}\n`
-    );
-
-    // Zig
-    fs.writeFileSync(
-      path.join(dir, "util.zig"),
-      `pub fn doubleVal(x: i32) i32 {\n    return x * 2;\n}\n\ntest "double works" {\n    const y = doubleVal(4);\n    _ = y;\n}\n`
-    );
-
-    // JavaScript (no tsconfig.json here -> owned by UniversalBackend)
-    fs.writeFileSync(
-      path.join(dir, "helper.mjs"),
-      `export function jsSum(a, b) {\n  return a + b;\n}\n`
-    );
-
-    // Bash
-    fs.writeFileSync(
-      path.join(dir, "deploy.sh"),
-      `#!/usr/bin/env bash\nrun_deploy() {\n  echo "deploying"\n}\n`
-    );
-
-    const daemon = new LayersDaemon(dir, 0);
-    daemons.push(daemon);
-    await daemon.ready();
-
-    // Verify symbols indexed across ALL 12 languages!
-    assert.ok(daemon.index.getSymbol("math.h::Vec2"), "C struct");
-    assert.ok(daemon.index.getSymbol("math.h::add_ints"), "C function");
-    assert.ok(daemon.index.getSymbol("engine.cpp::Engine"), "C++ class");
-    assert.ok(daemon.index.getSymbol("engine.cpp::Engine.compute"), "C++ method");
-    assert.ok(daemon.index.getSymbol("Greeter.java::Greeter"), "Java interface");
-    assert.ok(daemon.index.getSymbol("Greeter.java::SimpleGreeter.greet"), "Java method");
-    assert.ok(daemon.index.getSymbol("Billing.cs::InvoiceService.Total"), "C# method");
-    assert.ok(daemon.index.getSymbol("order.rb::Order.total"), "Ruby method");
-    assert.ok(daemon.index.getSymbol("calc.lua::add_lua"), "Lua function");
-    assert.ok(daemon.index.getSymbol("Cart.php::Cart.countItems"), "PHP method");
-    assert.ok(daemon.index.getSymbol("Wallet.swift::Payable"), "Swift protocol");
-    assert.ok(daemon.index.getSymbol("Wallet.swift::Wallet.pay"), "Swift method");
-    assert.ok(daemon.index.getSymbol("Router.kt::Router.dispatch"), "Kotlin method");
-    assert.ok(daemon.index.getSymbol("util.zig::doubleVal"), "Zig function");
-    assert.ok(daemon.index.getSymbol("util.zig::test_double_works"), "Zig test");
-    assert.ok(daemon.index.getSymbol("helper.mjs::jsSum"), "JS function");
-    assert.ok(daemon.index.getSymbol("deploy.sh::run_deploy"), "Bash function");
-
-    // Verify Java implements discovery
-    const greeterIface = daemon.index.getSymbol("Greeter.java::Greeter");
-    const javaImpls = await daemon.host.findImplementations(greeterIface, daemon.index, 5);
-    assert.ok(javaImpls.includes("Greeter.java::SimpleGreeter"));
-
-    // Verify Ruby `end`-block `create inside:`!
-    const rbCreate = await daemon.editor.applyEdits({
-      edits: [
-        {
-          op: "create",
-          file: "order.rb",
-          position: "inside:order.rb::Order",
-          code: "def tax\n  @amount * 0.1\nend",
-        },
-      ],
-      verify: "types",
-    });
-    assert.equal(rbCreate.status, "ok", `Ruby create inside failed: ${JSON.stringify(rbCreate)}`);
-    assert.ok(daemon.index.getSymbol("order.rb::Order.tax"), "newly created Ruby method should be indexed");
-
-    // Verify Java `{}` `create inside:`!
-    const javaCreate = await daemon.editor.applyEdits({
-      edits: [
-        {
-          op: "create",
-          file: "Greeter.java",
-          position: "inside:Greeter.java::SimpleGreeter",
-          code: 'public String farewell() {\n    return "bye";\n}',
-        },
-      ],
-      verify: "types",
-    });
-    assert.equal(javaCreate.status, "ok", `Java create inside failed: ${JSON.stringify(javaCreate)}`);
-    assert.ok(daemon.index.getSymbol("Greeter.java::SimpleGreeter.farewell"));
-  });
-
-  it("handles 5-language polyglot workspace (TS + Go + Python + Rust + Bash)", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "layers-poly5-test-"));
+  it("handles 3-language Tier-1 polyglot workspace (TS + Go + Rust)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "layers-poly3-test-"));
     tempDirs.push(dir);
 
     fs.writeFileSync(
@@ -343,28 +210,20 @@ describe("layers Universal Rust Tree-sitter support (13 languages)", () => {
     fs.writeFileSync(path.join(dir, "web/app.ts"), `export function webFn(): number { return 1; }\n`);
 
     fs.mkdirSync(path.join(dir, "api"), { recursive: true });
-    fs.writeFileSync(path.join(dir, "go.mod"), `module example.com/poly5\n\ngo 1.22\n`);
+    fs.writeFileSync(path.join(dir, "go.mod"), `module example.com/poly3\n\ngo 1.22\n`);
     fs.writeFileSync(path.join(dir, "api/srv.go"), `package api\nfunc GoFn() int { return 2 }\n`);
-
-    fs.mkdirSync(path.join(dir, "ml"), { recursive: true });
-    fs.writeFileSync(path.join(dir, "ml/model.py"), `def py_fn() -> int:\n    return 3\n`);
 
     fs.mkdirSync(path.join(dir, "core"), { recursive: true });
     fs.writeFileSync(path.join(dir, "core/lib.rs"), `pub fn rs_fn() -> i32 { 4 }\n`);
-
-    fs.mkdirSync(path.join(dir, "scripts"), { recursive: true });
-    fs.writeFileSync(path.join(dir, "scripts/ci.sh"), `#!/usr/bin/env bash\nrun_ci() { echo ok; }\n`);
 
     const daemon = new LayersDaemon(dir, 0);
     daemons.push(daemon);
     await daemon.ready();
 
     assert.equal(daemon.host.language, "polyglot");
-    assert.deepEqual(daemon.host.languages.sort(), ["bash", "go", "python", "rust", "typescript"]);
+    assert.deepEqual(daemon.host.languages.sort(), ["go", "rust", "typescript"]);
     assert.ok(daemon.index.getSymbol("web/app.ts::webFn"));
     assert.ok(daemon.index.getSymbol("api/srv.go::GoFn"));
-    assert.ok(daemon.index.getSymbol("ml/model.py::py_fn"));
     assert.ok(daemon.index.getSymbol("core/lib.rs::rs_fn"));
-    assert.ok(daemon.index.getSymbol("scripts/ci.sh::run_ci"));
   });
 });

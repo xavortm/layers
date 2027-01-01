@@ -14,6 +14,7 @@ import {
   SliceRequest,
   SliceResponse,
   SymbolKind,
+  TestFileHint,
   TypeSliceItem,
 } from "./types.js";
 import {
@@ -115,7 +116,14 @@ export class Slicer {
       const seenT = new Set(targetIds);
       let addedCallers = 0;
       for (const sId of seedIds) {
-        for (const r of this.index.getReferencedBy(sId)) {
+        const refs = [...this.index.getReferencedBy(sId)].sort((a, b) => {
+          const sa = this.index.getSymbol(a.targetId);
+          const sb = this.index.getSymbol(b.targetId);
+          const aTest = sa?.kind === "test" || this.backend.isTestFile(a.file) ? 1 : 0;
+          const bTest = sb?.kind === "test" || this.backend.isTestFile(b.file) ? 1 : 0;
+          return aTest - bTest;
+        });
+        for (const r of refs) {
           if (addedCallers >= 8) break;
           if (targetedParents.has(r.targetId)) continue;
           if (!seenT.has(r.targetId)) {
@@ -297,11 +305,31 @@ export class Slicer {
     const types: TypeSliceItem[] = [];
     const seenTypes = new Set<string>();
     let tier2Used = 0;
+    let addedParentStructs = 0;
     for (const id of editableSet) {
+      const edSym = this.index.getSymbol(id);
+      const typeCandidates: string[] = [];
+      // Include non-test parent struct/enum of primary seeds (max 2, auto-truncated to 20L below)
+      // so methods on RequestHeader/ResponseHeader/Stats expose their struct fields on Turn 2
+      // without dumping giant caller structs into ## TYPES.
+      if (edSym?.parentId && seenSeeds.has(id) && addedParentStructs < 2) {
+        const pSym = this.index.getSymbol(edSym.parentId);
+        if (
+          pSym &&
+          !this.backend.isTestFile(pSym.file) &&
+          (pSym.kind === "struct" || pSym.kind === "enum")
+        ) {
+          typeCandidates.push(edSym.parentId);
+          addedParentStructs++;
+        }
+      }
       for (const tId of this.index.getUsedTypes(id)) {
+        typeCandidates.push(tId);
+      }
+      for (const tId of typeCandidates) {
         if (seenTypes.has(tId) || editableSet.has(tId) || skeletonSet.has(tId) || excludeSet.has(tId)) continue;
         const tSym = this.index.getSymbol(tId);
-        if (!tSym || !TYPE_KINDS.has(tSym.kind)) continue;
+        if (!tSym || !TYPE_KINDS.has(tSym.kind) || this.backend.isTestFile(tSym.file)) continue;
         seenTypes.add(tId);
         const commentPrefix = this.backend.getLineCommentPrefix(tSym.file);
         const compactTypeCode = stripLeadingDocComments(tSym.code);
@@ -381,8 +409,16 @@ export class Slicer {
 
     const editableBaseNames = new Set<string>();
     for (const ed of editable) {
-      const base = path.basename(ed.file).replace(/\.(ts|tsx|mts|cts|go|py)$/, "").toLowerCase();
+      const base = path.basename(ed.file).replace(/\.(ts|tsx|mts|cts|go|rs)$/, "").toLowerCase();
       if (base.length >= 2) editableBaseNames.add(base);
+      // Also extract symbol-name tokens (e.g. ZodString -> "string", RequestHeader -> "header")
+      // so repos with types.ts + __tests__/string.test.ts find their exact test file!
+      const symPart = ed.id.split("::")[1] ?? "";
+      for (const tok of tokenizeForSearch(symPart)) {
+        if (tok.length >= 4 && !["test", "tests", "types", "index", "parse", "check", "error"].includes(tok)) {
+          editableBaseNames.add(tok);
+        }
+      }
     }
 
     const candidateTests: Array<{ sym: IndexedSymbol; sameBase: boolean; refCount: number; lineCount: number }> = [];
@@ -416,6 +452,8 @@ export class Slicer {
         a.refCount - b.refCount ||
         a.lineCount - b.lineCount
     );
+
+    const testFiles = this.collectTestFileHints(editable, editableBaseNames, candidateTests);
 
     for (const cand of candidateTests.slice(0, 20)) {
       if (tests.length >= 2) break;
@@ -508,9 +546,103 @@ export class Slicer {
       types,
       callees,
       tests,
+      test_files: testFiles.length > 0 ? testFiles : undefined,
       callers,
       co_changed: coChanged.length > 0 ? coChanged : undefined,
     };
+  }
+
+  private collectTestFileHints(
+    editable: EditableSliceItem[],
+    editableBaseNames: Set<string>,
+    candidateTests: Array<{ sym: IndexedSymbol; sameBase: boolean; refCount: number; lineCount: number }>
+  ): TestFileHint[] {
+    const hints: TestFileHint[] = [];
+    const seenFiles = new Set<string>();
+
+    // 1. Inline test modules / #[test] functions inside editable files (e.g. Rust `#[cfg(test)] mod tests`)
+    for (const ed of editable) {
+      if (seenFiles.has(ed.file) || hints.length >= 4) continue;
+      const fileSyms = this.index.getFileSymbols(ed.file);
+      const inlineTests = fileSyms.filter((s) => s.kind === "test");
+      const testMod = fileSyms.find(
+        (s) => s.kind === "module" && (s.name === "tests" || s.name === "test")
+      );
+      if (testMod || inlineTests.length > 0) {
+        const abs = toAbsPath(this.backend.rootDir, ed.file);
+        const text = this.backend.getFileText(abs);
+        const totalLines = text ? text.split("\n").length : ed.lines[1];
+        if (testMod) {
+          const tailStart = Math.max(testMod.startLine, testMod.endLine - 40);
+          hints.push({
+            file: ed.file,
+            total_lines: totalLines,
+            hint: `inline ${testMod.id} L${testMod.startLine}-${testMod.endLine} (${inlineTests.length} tests, tail: L${tailStart}-${testMod.endLine})`,
+          });
+        } else {
+          const minL = Math.min(...inlineTests.map((t) => t.startLine));
+          const maxL = Math.max(...inlineTests.map((t) => t.endLine));
+          hints.push({
+            file: ed.file,
+            total_lines: totalLines,
+            hint: `${inlineTests.length} inline tests L${minL}-${maxL}`,
+          });
+        }
+        seenFiles.add(ed.file);
+      }
+    }
+
+    // 2. Companion test files (from linked tests + basename match in workspace test files)
+    const companionRelPaths: string[] = [];
+    for (const c of candidateTests) {
+      if (!seenFiles.has(c.sym.file) && !companionRelPaths.includes(c.sym.file)) {
+        companionRelPaths.push(c.sym.file);
+      }
+    }
+    if (companionRelPaths.length < 3 && editableBaseNames.size > 0) {
+      const allTests = this.backend.discoverTestFiles();
+      for (const abs of allTests) {
+        const rel = toPosixRel(this.backend.rootDir, abs);
+        if (seenFiles.has(rel) || companionRelPaths.includes(rel)) continue;
+        const base = path.posix.basename(rel).toLowerCase();
+        for (const eb of editableBaseNames) {
+          if (
+            base.startsWith(eb + ".") ||
+            base.startsWith(eb + "_") ||
+            base.includes("_" + eb + ".") ||
+            base.includes("_" + eb + "_")
+          ) {
+            companionRelPaths.push(rel);
+            break;
+          }
+        }
+        if (companionRelPaths.length >= 4) break;
+      }
+    }
+
+    for (const rel of companionRelPaths) {
+      if (hints.length >= 4 || seenFiles.has(rel)) break;
+      const abs = toAbsPath(this.backend.rootDir, rel);
+      let text = this.backend.getFileText(abs);
+      if (text === undefined && fs.existsSync(abs)) {
+        try {
+          text = fs.readFileSync(abs, "utf8");
+        } catch {
+          continue;
+        }
+      }
+      if (!text) continue;
+      const totalLines = text.split("\n").length;
+      const tailStart = Math.max(1, totalLines - 40);
+      hints.push({
+        file: rel,
+        total_lines: totalLines,
+        hint: `tail: L${tailStart}-${totalLines}`,
+      });
+      seenFiles.add(rel);
+    }
+
+    return hints;
   }
 
   private buildContainerSkeleton(sym: IndexedSymbol, children: IndexedSymbol[]): string {
@@ -621,23 +753,42 @@ export class Slicer {
     }
 
     if (req.mode === "raw") {
-      if (!req.file) return { error: "file is required for mode='raw'" };
-      const abs = toAbsPath(this.backend.rootDir, req.file);
-      if (!fs.existsSync(abs)) return { error: `File not found: ${req.file}` };
+      let targetFile = req.file;
+      let anchorSym: IndexedSymbol | undefined;
+      if (!targetFile && req.ids && req.ids.length > 0) {
+        anchorSym = this.index.getSymbol(req.ids[0]);
+        targetFile = anchorSym?.file ?? req.ids[0].split("::")[0];
+      }
+      if (!targetFile) return { error: "file is required for mode='raw'" };
+      const abs = toAbsPath(this.backend.rootDir, targetFile);
+      if (!fs.existsSync(abs)) return { error: `File not found: ${targetFile}` };
       const lines = fs.readFileSync(abs, "utf8").split("\n");
-      const start = Math.max((req.range?.[0] ?? 1) - 1, 0);
-      const end = Math.min(req.range?.[1] ?? Math.min(start + 80, lines.length), lines.length);
+      const total = lines.length;
+      let rawStart: number;
+      let rawEnd: number;
+      if (req.range) {
+        rawStart = req.range[0] < 0 ? total + req.range[0] + 1 : req.range[0];
+        rawEnd = req.range[1] < 0 ? total + req.range[1] + 1 : req.range[1];
+      } else if (anchorSym) {
+        rawStart = Math.max(1, anchorSym.startLine - 5);
+        rawEnd = Math.min(total, anchorSym.endLine + 5);
+      } else {
+        rawStart = 1;
+        rawEnd = Math.min(80, total);
+      }
+      const start = Math.max(rawStart - 1, 0);
+      const end = Math.min(Math.max(rawEnd, start + 1), total);
       return {
         file: toPosixRel(this.backend.rootDir, abs),
         range: [start + 1, end],
-        total_lines: lines.length,
+        total_lines: total,
         content: lines.slice(start, end).join("\n"),
       };
     }
 
     if (req.mode === "grep") {
       if (!req.query) return { error: "query is required for mode='grep'" };
-      return this.grepWorkspace(req.query, req.glob ?? req.file, req.limit ?? 30);
+      return this.grepWorkspace(req.query, req.glob ?? req.file, req.limit ?? 30, req.context);
     }
 
     if (req.mode === "path") {
@@ -805,9 +956,21 @@ export class Slicer {
         }
       }
       // Thin-wrapper callee promotion (query-discovered seeds only): if a seed is a tiny wrapper
-      // (<=15 lines, e.g. VisitAll -> All), promote up to 2 direct same-file callees in 1 shot.
-      if (!explicitSeeds.has(sId) && sym.endLine - sym.startLine + 1 <= 15 && sym.kind !== "test") {
+      // (<=30 total lines and <=14 non-comment body lines, e.g. VisitAll -> All), promote up to 2
+      // direct same-file callees immediately after the wrapper so they aren't starved by later seeds.
+      const totalL = sym.endLine - sym.startLine + 1;
+      const bodyL =
+        totalL <= 30
+          ? sym.code
+              .split("\n")
+              .filter((l) => {
+                const t = l.trim();
+                return t.length > 0 && !t.startsWith("//") && !t.startsWith("/*") && !t.startsWith("*");
+              }).length
+          : totalL;
+      if (!explicitSeeds.has(sId) && totalL <= 30 && bodyL <= 14 && sym.kind !== "test") {
         let promoted = 0;
+        let insertAt = ordered.indexOf(sId) + 1;
         for (const refId of this.index.getReferences(sId)) {
           if (promoted >= 2) break;
           if (seen.has(refId)) continue;
@@ -817,10 +980,11 @@ export class Slicer {
             rSym.file === sym.file &&
             rSym.kind !== "test" &&
             !CONTAINER_KINDS.has(rSym.kind) &&
-            this.index.getReferencedBy(refId).length <= 20
+            this.index.getReferencedBy(refId).length <= 35
           ) {
             seen.add(refId);
-            ordered.push(refId);
+            ordered.splice(insertAt, 0, refId);
+            insertAt++;
             promoted++;
           }
         }
@@ -887,13 +1051,28 @@ export class Slicer {
   private grepWorkspace(
     query: string,
     globFilter?: string,
-    limit = 30
+    limit = 30,
+    contextLines?: number
   ): {
     query: string;
-    matches: Array<{ file: string; line: number; symbol?: string; text: string }>;
+    matches: Array<{
+      file: string;
+      line: number;
+      symbol?: string;
+      text: string;
+      before?: string[];
+      after?: string[];
+    }>;
     truncated: boolean;
   } {
-    const matches: Array<{ file: string; line: number; symbol?: string; text: string }> = [];
+    const rawMatches: Array<{
+      file: string;
+      line: number;
+      symbol?: string;
+      text: string;
+      lines: string[];
+      lineIdx: number;
+    }> = [];
     const lowerQuery = query.toLowerCase();
     let queryRegex: RegExp | undefined;
     if (/[\\.*+?^${}()|[\]]/.test(query)) {
@@ -944,6 +1123,9 @@ export class Slicer {
             const lines = text.split("\n");
             let offset = 0;
             const hasIndexedSyms = this.index.getFileSymbols(rel).length > 0;
+            const isSingleFileGlob = !!globFilter && !globFilter.includes("*") && !globFilter.includes("?");
+            const maxPerFile = isSingleFileGlob ? limit : Math.min(limit, 6);
+            let fileHits = 0;
             for (let i = 0; i < lines.length; i++) {
               const lineText = lines[i];
               const hit = queryRegex
@@ -953,15 +1135,21 @@ export class Slicer {
                 const enc = hasIndexedSyms
                   ? this.index.findEnclosingSymbol(rel, offset)
                   : undefined;
-                matches.push({
+                rawMatches.push({
                   file: rel,
                   line: i + 1,
                   symbol: enc?.id,
-                  text: lineText.trim().slice(0, 180),
+                  text: lineText.trimEnd().slice(0, 180),
+                  lines,
+                  lineIdx: i,
                 });
-                if (matches.length >= limit) {
+                fileHits++;
+                if (rawMatches.length >= limit) {
                   truncated = true;
                   return;
+                }
+                if (fileHits >= maxPerFile) {
+                  break;
                 }
               }
               offset += lineText.length + 1;
@@ -974,6 +1162,48 @@ export class Slicer {
     };
 
     walk(this.backend.rootDir);
+
+    // Auto-include ±2 verbatim context lines when there are <=10 hits (or explicit context > 0)
+    // while keeping total output well under ~7KB so MCP never spills to disk.
+    const ctx =
+      contextLines !== undefined
+        ? Math.max(0, Math.min(5, Math.floor(contextLines)))
+        : rawMatches.length <= 10
+          ? 2
+          : 0;
+
+    let charBudget = 6800;
+    const matches = rawMatches.map((m) => {
+      if (ctx > 0 && charBudget > 300) {
+        const beforeStart = Math.max(0, m.lineIdx - ctx);
+        const afterEnd = Math.min(m.lines.length - 1, m.lineIdx + ctx);
+        const before = m.lines.slice(beforeStart, m.lineIdx).map((l) => l.trimEnd().slice(0, 160));
+        const after = m.lines.slice(m.lineIdx + 1, afterEnd + 1).map((l) => l.trimEnd().slice(0, 160));
+        const cost =
+          m.text.length +
+          before.reduce((a, s) => a + s.length + 8, 0) +
+          after.reduce((a, s) => a + s.length + 8, 0) +
+          60;
+        if (cost <= charBudget) {
+          charBudget -= cost;
+          return {
+            file: m.file,
+            line: m.line,
+            symbol: m.symbol,
+            text: m.text,
+            before,
+            after,
+          };
+        }
+      }
+      return {
+        file: m.file,
+        line: m.line,
+        symbol: m.symbol,
+        text: m.text.trim(),
+      };
+    });
+
     return { query, matches, truncated };
   }
 }
