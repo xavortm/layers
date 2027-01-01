@@ -34,7 +34,7 @@ const TOOLS = [
   {
     name: "layers_slice",
     description:
-      "Token-budgeted working slice of connected symbols (TypeScript, Go, Rust): returns editable bodies, enclosing scope, types, callee contracts, linked tests (with line counts & tails), and caller summaries in one shot. Best for >=500 LOC files or multi-file tasks; skip for small single-file edits (<400 LOC).",
+      "Token-budgeted working slice of connected symbols (TS/Go/Rust): editable bodies, scope, types, callee contracts, linked tests, and callers. Best for >=500 LOC or multi-file tasks.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -44,48 +44,29 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        query: {
-          type: "string",
-          description: "Natural-language or identifier search query (e.g. 'ZodString StringValidation' or 'Stats add_matched_lines')",
-        },
+        query: { type: "string", description: "Search query (identifiers or text)" },
         seeds: {
           type: "array",
           items: { type: "string" },
-          description: "Exact symbol IDs to seed the slice (format: 'rel/path.ts::SymbolName')",
+          description: "Exact symbol IDs ('rel/path.ts::Symbol')",
         },
-        file: {
-          type: "string",
-          description: "Optional relative file path or glob filter (e.g. 'src/types.ts' or 'crates/printer/**')",
-        },
+        file: { type: "string", description: "Relative path or glob filter" },
         exclude_ids: {
           type: "array",
           items: { type: "string" },
-          description: "Symbol IDs already seen that should be omitted from this slice",
+          description: "Symbol IDs to omit",
         },
-        budget: {
-          type: "number",
-          description: "Max token budget for the slice (default 2350, stays inline without spilling)",
-        },
-        include_callers: {
-          type: "boolean",
-          description: "When true, include up to 8 direct caller bodies in the editable section",
-        },
-        format: {
-          type: "string",
-          enum: ["compact", "json"],
-          description: "Output format (default 'compact')",
-        },
-        root: {
-          type: "string",
-          description: "Absolute path to the workspace root directory",
-        },
+        budget: { type: "number", description: "Max tokens (default 2350)" },
+        include_callers: { type: "boolean", description: "Include up to 8 direct caller bodies" },
+        format: { type: "string", enum: ["compact", "json"], description: "Default 'compact'" },
+        root: { type: "string", description: "Workspace root path" },
       },
     },
   },
   {
     name: "layers_expand",
     description:
-      "Targeted drill-down escape hatch: expand symbol bodies, AST outline (file/symbol/workspace), full type definitions, paginated callers, shortest call path, raw file line range, or symbol-annotated workspace grep.",
+      "Drill-down: symbol body, contracts, types, paginated callers, call path, raw lines, AST outline, or symbol-annotated grep.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -99,72 +80,38 @@ const TOOLS = [
         mode: {
           type: "string",
           enum: ["body", "contract", "types", "callers", "raw", "grep", "path", "outline"],
-          description: "Expansion mode: 'body' (full symbol source), 'contract' (signatures), 'types' (full type defs), 'callers' (paginated callers), 'raw' (line range), 'grep' (symbol-annotated search), 'path' (call chain), 'outline' (AST outline)",
+          description: "body=source, contract=sigs, types=defs, callers=refs, raw=lines, grep=search, path=call chain, outline=AST",
         },
         ids: {
           type: "array",
           items: { type: "string" },
-          description: "Symbol IDs for modes 'body', 'contract', 'types', 'callers', or symbol-scoped 'outline'",
+          description: "Symbol IDs (body/contract/types/callers/outline)",
         },
-        file: {
-          type: "string",
-          description: "Relative file path for modes 'raw', file-scoped 'outline', or as a glob filter for 'grep'",
-        },
+        file: { type: "string", description: "Relative path (raw/outline) or glob (grep)" },
         range: {
           type: "array",
           items: { type: "number" },
           minItems: 2,
           maxItems: 2,
-          description: "1-indexed inclusive [startLine, endLine] range for mode='raw' (negative values count from EOF, e.g. [-50, -1] for last 50 lines)",
+          description: "1-indexed inclusive [start, end] for raw (negative from EOF)",
         },
-        query: {
-          type: "string",
-          description: "Case-insensitive substring or regex search pattern for mode='grep'",
-        },
-        glob: {
-          type: "string",
-          description: "Optional file glob filter for mode='grep' (e.g. 'src/**/*.ts' or 'crates/printer/**')",
-        },
-        context: {
-          type: "number",
-          description: "Surrounding verbatim context lines for mode='grep' (default: auto 2 when <=10 matches, 0 otherwise; max 5)",
-        },
-        from: {
-          type: "string",
-          description: "Starting symbol ID for mode='path'",
-        },
-        to: {
-          type: "string",
-          description: "Target symbol ID for mode='path'",
-        },
-        max_depth: {
-          type: "number",
-          description: "Maximum hop depth for mode='path' (default 6)",
-        },
-        limit: {
-          type: "number",
-          description: "Maximum number of results to return for 'callers', 'outline', or 'grep'",
-        },
-        offset: {
-          type: "number",
-          description: "0-indexed pagination offset for 'callers' or 'outline'",
-        },
-        format: {
-          type: "string",
-          enum: ["compact", "json"],
-          description: "Output format (default 'compact')",
-        },
-        root: {
-          type: "string",
-          description: "Absolute path to the workspace root directory",
-        },
+        query: { type: "string", description: "Substring/regex pattern (grep)" },
+        glob: { type: "string", description: "File glob filter (grep)" },
+        context: { type: "number", description: "Context lines for grep (0-5, default auto)" },
+        from: { type: "string", description: "Start symbol ID (path)" },
+        to: { type: "string", description: "Target symbol ID (path)" },
+        max_depth: { type: "number", description: "Max hops for path (default 6)" },
+        limit: { type: "number", description: "Max results (callers/outline/grep)" },
+        offset: { type: "number", description: "0-indexed offset (callers/outline)" },
+        format: { type: "string", enum: ["compact", "json"], description: "Default 'compact'" },
+        root: { type: "string", description: "Workspace root path" },
       },
     },
   },
   {
     name: "layers_verify",
     description:
-      "Fast post-edit verification after native file edits: refreshes touched files in the hot daemon, runs incremental typecheck (TS/Go/cargo check), auto-expands up to 5 broken external callers, and optionally runs targeted or full tests in one call.",
+      "Post-edit check: refresh files in daemon, incremental typecheck (TS/Go/Rust), expand up to 5 broken callers, optional tests.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -177,29 +124,22 @@ const TOOLS = [
         files: {
           type: "array",
           items: { type: "string" },
-          description: "Workspace-relative or absolute paths of edited files to refresh and verify (omit to check all project files)",
+          description: "Edited file paths (omit for all)",
         },
         verify: {
           type: "string",
           enum: ["types", "tests", "tests_all"],
-          description: "Verification level: 'types' (default, fast incremental typecheck + broken callers), 'tests' (targeted tests), or 'tests_all' (full test suite)",
+          description: "types (default), tests (targeted), or tests_all",
         },
-        format: {
-          type: "string",
-          enum: ["compact", "json"],
-          description: "Output format (default 'compact')",
-        },
-        root: {
-          type: "string",
-          description: "Absolute path to the workspace root directory",
-        },
+        format: { type: "string", enum: ["compact", "json"], description: "Default 'compact'" },
+        root: { type: "string", description: "Workspace root path" },
       },
     },
   },
   {
     name: "layers_apply",
     description:
-      "Optional batched AST-addressed edit engine (prefer op='patch') with syntax validation, auto-imports (TS/Go), incremental typecheck, optional tests, and broken-caller expansion. Native edit_file + layers_verify is also supported.",
+      "Batched AST edits (prefer op='patch') with syntax check, auto-imports (TS/Go), typecheck, optional tests, and broken-caller expansion.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -212,7 +152,7 @@ const TOOLS = [
       properties: {
         edits: {
           type: "array",
-          description: "List of atomic edit operations applied in one transaction",
+          description: "Atomic edit operations",
           items: {
             type: "object",
             required: ["op"],
@@ -220,80 +160,48 @@ const TOOLS = [
               op: {
                 type: "string",
                 enum: ["patch", "replace", "create", "delete", "import"],
-                description: "Operation kind",
+                description: "Edit kind",
               },
-              id: {
-                type: "string",
-                description: "Target symbol ID (required for 'patch', 'replace', 'delete')",
-              },
-              sha: {
-                type: "string",
-                description: "8-char symbol SHA from layers_slice/layers_expand (required for 'patch', 'replace', 'delete')",
-              },
-              target: {
-                type: "string",
-                description: "Exact substring inside the symbol to replace (single-hunk shorthand for op='patch')",
-              },
-              replacement: {
-                type: "string",
-                description: "Replacement text for single-hunk op='patch'",
-              },
+              id: { type: "string", description: "Target symbol ID (patch/replace/delete)" },
+              sha: { type: "string", description: "8-char symbol SHA (patch/replace/delete)" },
+              target: { type: "string", description: "Exact substring to replace (single-hunk patch)" },
+              replacement: { type: "string", description: "Replacement text (single-hunk patch)" },
               edits: {
                 type: "array",
-                description: "Multiple {target, replacement} hunks within the same symbol for op='patch'",
+                description: "Multiple {target, replacement} hunks (patch)",
                 items: {
                   type: "object",
                   required: ["target", "replacement"],
                   properties: {
-                    target: { type: "string", description: "Exact substring to replace" },
+                    target: { type: "string", description: "Exact substring" },
                     replacement: { type: "string", description: "Replacement text" },
                   },
                 },
               },
-              code: {
-                type: "string",
-                description: "Full symbol source code (required for op='replace' and op='create')",
-              },
-              file: {
-                type: "string",
-                description: "Workspace-relative file path (required for op='create' and op='import')",
-              },
+              code: { type: "string", description: "Full symbol source (replace/create)" },
+              file: { type: "string", description: "Relative file path (create/import)" },
               position: {
                 type: "string",
-                description: "Insertion position for op='create': 'top', 'bottom', 'after:<symbolId>', or 'inside:<symbolId>'",
+                description: "'top'|'bottom'|'after:<id>'|'inside:<id>' (create)",
               },
-              statement: {
-                type: "string",
-                description: "Import statement or package path for op='import'",
-              },
+              statement: { type: "string", description: "Import statement or package (import)" },
             },
           },
         },
-        auto_imports: {
-          type: "boolean",
-          description: "Automatically add missing imports for TS/Go (default true)",
-        },
+        auto_imports: { type: "boolean", description: "Auto-add missing TS/Go imports (default true)" },
         verify: {
           type: "string",
           enum: ["types", "tests", "tests_all", "none"],
-          description: "Post-edit verification level (default 'types')",
+          description: "Post-edit check (default 'types')",
         },
-        format: {
-          type: "string",
-          enum: ["compact", "json"],
-          description: "Output format (default 'compact')",
-        },
-        root: {
-          type: "string",
-          description: "Absolute path to the workspace root directory",
-        },
+        format: { type: "string", enum: ["compact", "json"], description: "Default 'compact'" },
+        root: { type: "string", description: "Workspace root path" },
       },
     },
   },
   {
     name: "layers_refactor",
-    description:
-      "Compiler-grade multi-file symbol rename on CPU (TypeScript and Go; disabled for Rust to prevent unsafe text-based corruption).",
+    description: "Multi-file symbol rename (TS/Go; disabled for Rust).",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -304,21 +212,17 @@ const TOOLS = [
       type: "object",
       required: ["op", "id", "new_name"],
       properties: {
-        op: { type: "string", enum: ["rename"], description: "Refactor operation ('rename')" },
-        id: { type: "string", description: "Symbol ID to rename" },
-        new_name: { type: "string", description: "New valid identifier name" },
-        format: {
-          type: "string",
-          enum: ["compact", "json"],
-          description: "Output format (default 'compact')",
-        },
-        root: { type: "string", description: "Absolute path to the workspace root directory" },
+        op: { type: "string", enum: ["rename"], description: "Operation" },
+        id: { type: "string", description: "Symbol ID" },
+        new_name: { type: "string", description: "New identifier" },
+        format: { type: "string", enum: ["compact", "json"], description: "Default 'compact'" },
+        root: { type: "string", description: "Workspace root path" },
       },
     },
   },
   {
     name: "layers_undo",
-    description: "Restore pre-edit snapshot from layers_apply or layers_refactor (guards external edits unless force=true).",
+    description: "Restore pre-edit snapshot from layers_apply/layers_refactor.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -328,21 +232,16 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        snapshot_id: { type: "string", description: "Snapshot ID to restore (defaults to most recent)" },
-        force: { type: "boolean", description: "Overwrite files even if modified externally since snapshot" },
-        format: {
-          type: "string",
-          enum: ["compact", "json"],
-          description: "Output format (default 'compact')",
-        },
-        root: { type: "string", description: "Absolute path to the workspace root directory" },
+        snapshot_id: { type: "string", description: "Snapshot ID (default latest)" },
+        force: { type: "boolean", description: "Overwrite external edits" },
+        format: { type: "string", enum: ["compact", "json"], description: "Default 'compact'" },
+        root: { type: "string", description: "Workspace root path" },
       },
     },
   },
   {
     name: "layers_index_tests",
-    description:
-      "Build dynamic symbol -> test map via V8 coverage (TS) or go test -coverprofile (Go) so targeted verify='tests' catches indirect integration tests.",
+    description: "Build symbol->test map via coverage (TS/Go) for targeted verify='tests'.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -352,15 +251,82 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        root: { type: "string", description: "Absolute path to the workspace root directory" },
+        root: { type: "string", description: "Workspace root path" },
       },
     },
   },
 ];
 
-function parseServerConfig(): { rootDir: string; allowedRoots: string[] } {
+const WEDGE_TOOLS = [
+  {
+    name: "layers_slice",
+    description: "Token-budgeted symbol slice (bodies, scope, types, contracts, tests, callers).",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search query" },
+        seeds: { type: "array", items: { type: "string" }, description: "Symbol IDs ('path::Sym')" },
+        file: { type: "string", description: "Path/glob filter" },
+        exclude_ids: { type: "array", items: { type: "string" } },
+        budget: { type: "number", description: "Max tokens (2350)" },
+        include_callers: { type: "boolean" },
+        root: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "layers_expand",
+    description: "Drill-down: body, contract, types, callers, raw lines, grep, path, or outline.",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: "object",
+      required: ["mode"],
+      properties: {
+        mode: {
+          type: "string",
+          enum: ["body", "contract", "types", "callers", "raw", "grep", "path", "outline"],
+        },
+        ids: { type: "array", items: { type: "string" } },
+        file: { type: "string" },
+        range: {
+          type: "array",
+          items: { type: "number" },
+          minItems: 2,
+          maxItems: 2,
+          description: "[start,end] 1-indexed (raw)",
+        },
+        query: { type: "string", description: "Pattern (grep)" },
+        glob: { type: "string" },
+        context: { type: "number" },
+        from: { type: "string" },
+        to: { type: "string" },
+        max_depth: { type: "number" },
+        limit: { type: "number" },
+        offset: { type: "number" },
+        root: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "layers_verify",
+    description: "Post-edit check: refresh daemon, typecheck, expand broken callers, optional tests.",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        files: { type: "array", items: { type: "string" }, description: "Edited paths (omit=all)" },
+        verify: { type: "string", enum: ["types", "tests", "tests_all"] },
+        root: { type: "string" },
+      },
+    },
+  },
+];
+
+function parseServerConfig(): { rootDir: string; allowedRoots: string[]; wedge: boolean } {
   const args = process.argv.slice(2);
   let rootDir = process.env.LAYERS_ROOT ?? process.cwd();
+  let wedge = process.env.LAYERS_WEDGE === "1" || process.env.LAYERS_WEDGE === "true";
   const extraRoots: string[] = [];
 
   if (process.env.LAYERS_ALLOW_ROOTS) {
@@ -380,12 +346,14 @@ function parseServerConfig(): { rootDir: string; allowedRoots: string[] } {
       for (const r of args[i].slice("--allow-roots=".length).split(",")) {
         if (r.trim()) extraRoots.push(r.trim());
       }
+    } else if (args[i] === "--wedge") {
+      wedge = true;
     }
   }
 
   const canonicalMain = canonicalRoot(rootDir);
   const allowed = Array.from(new Set([canonicalMain, ...extraRoots.map((r) => canonicalRoot(r))]));
-  return { rootDir: canonicalMain, allowedRoots: allowed };
+  return { rootDir: canonicalMain, allowedRoots: allowed, wedge };
 }
 
 function isRootAllowed(candidate: string, allowedRoots: string[]): boolean {
@@ -445,7 +413,7 @@ server.setNotificationHandler(RootsListChangedNotificationSchema, async () => {
 });
 
 server.setRequestHandler(ListToolsRequestSchema, async () => {
-  return { tools: TOOLS };
+  return { tools: config.wedge ? WEDGE_TOOLS : TOOLS };
 });
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
@@ -461,6 +429,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       ErrorCode.InvalidParams,
       `Workspace root not allowed: ${targetRoot}. Start layers-mcp with --allow-roots to permit additional workspaces.`
     );
+  }
+
+  if (config.wedge && name !== "layers_slice" && name !== "layers_expand" && name !== "layers_verify") {
+    throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${name}`);
   }
 
   let endpoint: string;

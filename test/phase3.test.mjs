@@ -197,6 +197,7 @@ describe("layers Phase 3 (MCP, V8 coverage, Hybrid RRF)", () => {
 
       const list = await call("tools/list");
       const names = list.result.tools.map((t) => t.name);
+      assert.equal(names.length, 7);
       assert.ok(names.includes("layers_slice"));
       assert.ok(names.includes("layers_verify"));
       assert.ok(names.includes("layers_apply"));
@@ -272,6 +273,78 @@ describe("layers Phase 3 (MCP, V8 coverage, Hybrid RRF)", () => {
       rl.close();
       child.kill();
     }
+  });
+
+  it("serves compact 3-tool MCP surface in --wedge and LAYERS_WEDGE=1 modes", async () => {
+    const dir = makeIndirectRepo();
+    dirs.push(dir);
+
+    const runWedgeSession = async (args, envExtra = {}) => {
+      const child = spawn(process.execPath, [MCP_PATH, "--root", dir, ...args], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, ...envExtra },
+      });
+      const rl = readline.createInterface({ input: child.stdout });
+      const pending = new Map();
+      rl.on("line", (line) => {
+        const msg = JSON.parse(line);
+        const resolve = pending.get(msg.id);
+        if (resolve) {
+          pending.delete(msg.id);
+          resolve(msg);
+        }
+      });
+      let reqId = 0;
+      const call = (method, params = {}) =>
+        new Promise((resolve) => {
+          const id = ++reqId;
+          pending.set(id, resolve);
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+        });
+
+      try {
+        const init = await call("initialize", {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "test-wedge", version: "1.0" },
+        });
+        assert.equal(init.result.serverInfo.name, "layers-mcp");
+
+        const list = await call("tools/list");
+        const names = list.result.tools.map((t) => t.name);
+        assert.deepEqual(names, ["layers_slice", "layers_expand", "layers_verify"]);
+
+        // layers_slice works in wedge mode
+        const sliceRes = await call("tools/call", {
+          name: "layers_slice",
+          arguments: { query: "PaymentEngine charge" },
+        });
+        assert.equal(sliceRes.result.isError, false);
+        assert.ok(sliceRes.result.content[0].text.includes("PaymentEngine.charge"));
+
+        // layers_verify works in wedge mode
+        const verifyRes = await call("tools/call", {
+          name: "layers_verify",
+          arguments: { files: ["src/engine.ts"], verify: "types" },
+        });
+        assert.equal(verifyRes.result.isError, false);
+        assert.ok(verifyRes.result.content[0].text.includes("STATUS: ok"));
+
+        // Non-wedge tool is rejected
+        const blockedTool = await call("tools/call", {
+          name: "layers_apply",
+          arguments: { edits: [] },
+        });
+        assert.equal(blockedTool.error?.code, -32602);
+        assert.ok(blockedTool.error?.message.includes("Unknown tool"));
+      } finally {
+        rl.close();
+        child.kill();
+      }
+    };
+
+    await runWedgeSession(["--wedge"]);
+    await runWedgeSession([], { LAYERS_WEDGE: "1" });
   });
 
   it("computes PageRank, multi-hop shortest paths, and git co-change hints", async () => {
