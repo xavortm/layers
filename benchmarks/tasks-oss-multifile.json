@@ -1,0 +1,46 @@
+[
+  {
+    "id": "zod-slug-validation",
+    "lang": "typescript",
+    "label": "TypeScript",
+    "category": "search-and-multifile-feature",
+    "repo": "colinhacks/zod",
+    "ossDir": "zod",
+    "prompt": "Add a `.slug()` string validation method to `ZodString` that accepts lowercase URL slugs matching `/^[a-z0-9]+(?:-[a-z0-9]+)*$/`. Wire it through Zod's `StringValidation` issue type and default English error map (returning `Invalid slug`), support an optional custom error message parameter matching existing string checks, and add unit tests covering valid slugs, invalid slugs, default error message, and custom error message.",
+    "verifyCmd": "npx tsc --noEmit && npx jest src/__tests__/string.test.ts --no-coverage",
+    "symlinkDirs": ["node_modules"]
+  },
+  {
+    "id": "fasthttp-header-helpers",
+    "lang": "go",
+    "label": "Go",
+    "category": "search-and-project-edit",
+    "repo": "valyala/fasthttp",
+    "ossDir": "fasthttp",
+    "prompt": "Add two methods to both `RequestHeader` and `ResponseHeader`: (1) `HasHeaderValue(key, value string) bool` which checks whether any header entry matching `key` (case-insensitive) has exact value `value`; (2) `HeaderCount() int` which returns the number of custom headers plus any set standard headers (such as Content-Type, Content-Length when non-zero, User-Agent/Server, Host, etc. consistent with `VisitAll`). Expose matching convenience methods on `Request` and `Response`, and add unit tests covering both request and response headers.",
+    "verifyCmd": "go test -run 'TestHeader|TestRequest|TestResponse' ."
+  },
+  {
+    "id": "flask-strict-blueprint-endpoints",
+    "lang": "python",
+    "label": "Python",
+    "category": "cross-file-architecture-and-debugging",
+    "repo": "pallets/flask",
+    "ossDir": "flask",
+    "prompt": "Add a `has_endpoint(endpoint: str) -> bool` method on Flask's application class (checking registered `view_functions`) and a `strict_endpoint_check: bool = False` option on `Blueprint` wired through Flask's sansio blueprint/app registration layer so that registering a blueprint raises `ValueError` if any of its endpoints already exist on the app when `strict_endpoint_check=True`. Add pytest unit tests verifying `has_endpoint`, normal registration with `strict_endpoint_check=False`, and duplicate-endpoint rejection with `strict_endpoint_check=True`.",
+    "verifyCmd": "uv run --with pytest --with werkzeug --with jinja2 --with itsdangerous --with click --with blinker --with markupsafe pytest tests/test_blueprints.py -q"
+  },
+  {
+    "id": "ripgrep-printer-max-line-stat",
+    "lang": "rust",
+    "label": "Rust",
+    "category": "project-wide-refactor",
+    "repo": "BurntSushi/ripgrep",
+    "ossDir": "ripgrep",
+    "prompt": "Extend `grep_printer::Stats` to track `max_matched_line_len(&self) -> u64` with `add_matched_line_len(&mut self, len: u64)` (recording the maximum matched line length in bytes, and merging via `max` in `Stats::add`). Update all printers in `grep-printer` (`Standard`, `Summary`, `JSON`) to record matched line lengths when stats are enabled, and add unit tests in `grep-printer` verifying both single-search tracking and merged `Stats`.",
+    "verifyCmd": "cargo test -p grep-printer --lib",
+    "env": {
+      "CARGO_TARGET_DIR": "../shared-cargo-target"
+    }
+  }
+]

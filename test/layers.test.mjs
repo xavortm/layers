@@ -315,13 +315,10 @@ describe("layers Phase 1 core", () => {
     dirsToClean.push(dir);
 
     try {
-      const statusRaw = execFileSync(process.execPath, [CLI_PATH, "status", "--root", dir], {
+      const stoppedRaw = execFileSync(process.execPath, [CLI_PATH, "status", "--root", dir], {
         encoding: "utf8",
       });
-      const status = JSON.parse(statusRaw);
-      assert.equal(status.ok, true);
-      assert.equal(status.protocolVersion, 1);
-      assert.ok(status.symbols >= 10);
+      assert.equal(JSON.parse(stoppedRaw).running, false, "status should not auto-start daemon");
 
       const sliceRaw = execFileSync(
         process.execPath,
@@ -333,6 +330,14 @@ describe("layers Phase 1 core", () => {
         slice.editable.some((e) => e.id === "src/ledger.ts::LedgerService.transfer"),
         "BM25 over full body found transfer via error string InsufficientFunds"
       );
+
+      const statusRaw = execFileSync(process.execPath, [CLI_PATH, "status", "--root", dir], {
+        encoding: "utf8",
+      });
+      const status = JSON.parse(statusRaw);
+      assert.equal(status.ok, true);
+      assert.equal(status.protocolVersion, 1);
+      assert.ok(status.symbols >= 10);
 
       const compactSlice = execFileSync(
         process.execPath,

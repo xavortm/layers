@@ -1,0 +1,26 @@
+[
+  {
+    "taskId": "zod-slug-validation",
+    "noMcpId": "0b65bd7a-7998-4560-a59a-77eb2a653207",
+    "mcpId": "8fb1fa02-a3e3-4271-b7b7-4ee830914069",
+    "wedgeId": "bdb9906c-76a6-4240-9924-3253d107a267"
+  },
+  {
+    "taskId": "fasthttp-header-helpers",
+    "noMcpId": "c21a38e8-429d-4e3e-87c9-1830fbaa243a",
+    "mcpId": "a08b39dc-ac53-427f-8bc6-68e88880ee5f",
+    "wedgeId": "733f70d3-e649-49e7-9500-b6c74e3ccf3b"
+  },
+  {
+    "taskId": "flask-strict-blueprint-endpoints",
+    "noMcpId": "183f9198-5c7d-4a4d-bfb2-39f3fcd518b5",
+    "mcpId": "4b18f6be-025f-42a8-832f-f9c4fc0ab90e",
+    "wedgeId": "f02f5bf7-0c7b-4bc4-8cde-dff641b68d06"
+  },
+  {
+    "taskId": "ripgrep-printer-max-line-stat",
+    "noMcpId": "7ed92df3-4823-4c97-ac97-adae5d8074a1",
+    "mcpId": "063e0251-5805-4f4c-82cb-356d383f28c5",
+    "wedgeId": "6b2ee7dc-b63e-43c0-a982-74d777a1cdf7"
+  }
+]

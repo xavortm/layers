@@ -188,12 +188,17 @@ describe("layers Phase 3 (MCP, V8 coverage, Hybrid RRF)", () => {
       });
 
     try {
-      const init = await call("initialize", { clientInfo: { name: "test", version: "1.0" } });
+      const init = await call("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "test", version: "1.0" },
+      });
       assert.equal(init.result.serverInfo.name, "layers-mcp");
 
       const list = await call("tools/list");
       const names = list.result.tools.map((t) => t.name);
       assert.ok(names.includes("layers_slice"));
+      assert.ok(names.includes("layers_verify"));
       assert.ok(names.includes("layers_apply"));
       assert.ok(names.includes("layers_index_tests"));
 

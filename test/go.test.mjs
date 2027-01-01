@@ -594,8 +594,16 @@ describe("layers Go codebase support", () => {
     assert.equal(patchRes.status, "ok", JSON.stringify(patchRes));
     assert.equal(patchRes.tests?.passed, true);
 
-    // Also test CLI auto-start + status + stop on Go repo
+    // Also test CLI auto-start (via slice) + status (does not auto-start) + stop on Go repo
     daemon.host.dispose();
+    const stoppedStatusRaw = execFileSync(process.execPath, [CLI_PATH, "status", "--root", dir], {
+      encoding: "utf8",
+    });
+    assert.equal(JSON.parse(stoppedStatusRaw).running, false);
+
+    execFileSync(process.execPath, [CLI_PATH, "slice", "--root", dir, "--query", "CalculateFinalTotal"], {
+      encoding: "utf8",
+    });
     const statusRaw = execFileSync(process.execPath, [CLI_PATH, "status", "--root", dir], {
       encoding: "utf8",
     });

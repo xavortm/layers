@@ -17,6 +17,7 @@ import {
   TypeSliceItem,
 } from "./types.js";
 import {
+  createWorkspaceIgnoreMatcher,
   deduplicateScopeBlocks,
   estimateTokens,
   globToRegExp,
@@ -38,7 +39,9 @@ export class Slicer {
   ) {}
 
   async buildSlice(req: SliceRequest): Promise<SliceResponse> {
-    const budget = Math.max(req.budget ?? 2200, 400);
+    // Cap compact slices at 2350 tokens (~9.4KB) so MCP clients return 100% inline without spilling to disk
+    const rawBudget = Math.max(req.budget ?? 2300, 400);
+    const budget = req.format === "json" ? rawBudget : Math.min(rawBudget, 2350);
     const excludeSet = new Set<string>(req.exclude_ids ?? []);
     const seedIds: string[] = [];
     const seenSeeds = new Set<string>();
@@ -68,9 +71,9 @@ export class Slicer {
     }
 
     if (req.query) {
-      const hits = this.index.searchHybrid(req.query, 12, fileFilter);
+      const hits = this.index.searchHybrid(req.query, 16, fileFilter);
       for (const h of hits) {
-        if (!seenSeeds.has(h.id) && !excludeSet.has(h.id) && seedIds.length < 6) {
+        if (!seenSeeds.has(h.id) && !excludeSet.has(h.id) && seedIds.length < 8) {
           seedIds.push(h.id);
           seenSeeds.add(h.id);
         }
@@ -80,7 +83,7 @@ export class Slicer {
         .getAllSymbols()
         .filter((s) => fileFilter!(s.file) && !excludeSet.has(s.id) && s.kind !== "test")
         .sort((a, b) => this.index.getPageRank(b.id) - this.index.getPageRank(a.id));
-      for (const s of matching.slice(0, 6)) {
+      for (const s of matching.slice(0, 8)) {
         if (!seenSeeds.has(s.id)) {
           seedIds.push(s.id);
           seenSeeds.add(s.id);
@@ -88,7 +91,7 @@ export class Slicer {
       }
     }
 
-    let targetIds = (await this.computeConnectedTargets(seedIds)).filter(
+    let targetIds = (await this.computeConnectedTargets(seedIds, new Set(req.seeds ?? []))).filter(
       (id) => !excludeSet.has(id)
     );
 
@@ -107,16 +110,18 @@ export class Slicer {
       targetIds = targetIds.filter((id) => explicitSeeds.has(id) || !targetedParents.has(id));
     }
 
+    const callerAddedSet = new Set<string>();
     if (req.include_callers) {
       const seenT = new Set(targetIds);
       let addedCallers = 0;
       for (const sId of seedIds) {
         for (const r of this.index.getReferencedBy(sId)) {
-          if (addedCallers >= 6) break;
+          if (addedCallers >= 8) break;
           if (targetedParents.has(r.targetId)) continue;
           if (!seenT.has(r.targetId)) {
             seenT.add(r.targetId);
             targetIds.push(r.targetId);
+            callerAddedSet.add(r.targetId);
             const addedSym = this.index.getSymbol(r.targetId);
             if (addedSym?.parentId) targetedParents.add(addedSym.parentId);
             addedCallers++;
@@ -150,8 +155,8 @@ export class Slicer {
     // and query-focused intra-symbol folding for giant functions/methods)
     let tier1Used = 0;
     let tier1Lines = 0;
-    // Keep default slices under ~250 lines so MCP clients don't truncate inline output into a temp file
-    const maxTier1Lines = Math.max(180, Math.floor(budget / 14));
+    // Keep default slices under ~240 total lines (<10KB) so MCP clients return inline without spilling to disk
+    const maxTier1Lines = Math.max(190, Math.floor(budget / 12));
     const isSoleExplicitSeed = (id: string) =>
       explicitSeeds.size === 1 && explicitSeeds.has(id) && targetIds.length === 1;
 
@@ -194,7 +199,7 @@ export class Slicer {
       }
 
       // Fast pre-check before extracting enclosing scope for non-foldable symbols that cannot fit
-      if (editable.length > 0 && lineCount <= 90) {
+      if (editable.length > 0 && lineCount <= 140) {
         const minCost = estimateTokens(sym.code) + 20;
         const minLines = lineCount + 2;
         if (tier1Used + minCost > editableBudget || tier1Lines + minLines > maxTier1Lines) {
@@ -224,14 +229,14 @@ export class Slicer {
       let itemLines =
         item.code.split("\n").length + (effectiveScope ? effectiveScope.split("\n").length + 1 : 0) + 2;
 
-      // Intra-symbol query-focused folding for giant functions (>90 lines) that would
-      // otherwise overflow the slice budget/line cap or crowd out sibling targets.
+      // Intra-symbol query-focused folding for giant functions (>140 lines, or >90 lines when
+      // exceeding remaining budget on tight budgets) so they don't overflow or crowd out sibling targets.
       const remainingTier1 = editableBudget - tier1Used;
       if (
         !isSoleExplicitSeed(id) &&
-        lineCount > 90 &&
+        (lineCount > 140 || (lineCount > 90 && cost > remainingTier1)) &&
         (cost > remainingTier1 ||
-          cost > Math.floor(editableBudget * 0.55) ||
+          cost > Math.floor(editableBudget * 0.6) ||
           tier1Lines + itemLines > maxTier1Lines)
       ) {
         const commentPrefix = this.backend.getLineCommentPrefix(sym.file);
@@ -239,6 +244,7 @@ export class Slicer {
           sym.code,
           sym.startLine,
           sym.id,
+          sym.file,
           queryTerms,
           commentPrefix
         );
@@ -282,7 +288,7 @@ export class Slicer {
     usedTokens += tier1Used;
 
     // Tier 2: Referenced types (depth 1, 20-line cap)
-    const maxTotalLines = 265;
+    const maxTotalLines = Math.max(240, Math.floor(budget / 10));
     let totalLines = tier1Lines + 6;
     const typesBudget = Math.max(
       Math.floor(budget * 0.15),
@@ -316,16 +322,32 @@ export class Slicer {
     }
     usedTokens += tier2Used;
 
-    // Tier 3: 1-hop callee contracts (signatures only) + overflowed target contracts
+    // Tier 3: 1-hop callee contracts (signatures only) + non-caller overflowed target contracts
     const calleesBudget = Math.max(
       Math.floor(budget * 0.12),
       Math.floor(Math.max(0, budget - usedTokens) * 0.45)
     );
     const callees: ContractSliceItem[] = [];
     const seenCallees = new Set<string>();
+    const editableCallerIds = new Set<string>();
+    for (const id of editableSet) {
+      for (const r of this.index.getReferencedBy(id)) {
+        editableCallerIds.add(r.targetId);
+      }
+    }
     let tier3Used = 0;
     for (const ov of overflowContracts) {
-      if (seenCallees.has(ov.id) || editableSet.has(ov.id) || skeletonSet.has(ov.id)) continue;
+      // Never duplicate symbols already in ## TYPES and never leak callers into ## CALLEES
+      if (
+        seenCallees.has(ov.id) ||
+        editableSet.has(ov.id) ||
+        skeletonSet.has(ov.id) ||
+        seenTypes.has(ov.id) ||
+        callerAddedSet.has(ov.id) ||
+        (editableCallerIds.has(ov.id) && !seenSeeds.has(ov.id))
+      ) {
+        continue;
+      }
       const cost = estimateTokens(ov.signature) + 10;
       if (tier3Used + cost > calleesBudget || usedTokens + tier3Used + cost > budget || totalLines + 1 > maxTotalLines) continue;
       seenCallees.add(ov.id);
@@ -426,27 +448,30 @@ export class Slicer {
     }
     usedTokens += tier4Used;
 
-    // Tier 5: Callers summary (capped at 5 per editable symbol)
+    // Tier 5: Callers summary (capped at 5 per editable symbol, using merged callers for accurate counts)
     const callersBudget = Math.max(Math.floor(budget * 0.05), Math.max(0, budget - usedTokens));
     const callers: CallerSummaryItem[] = [];
     let tier5Used = 0;
     for (const id of editableSet) {
       const sym = this.index.getSymbol(id);
       if (!sym || sym.kind === "test") continue;
-      const refs = this.index
-        .getReferencedBy(id)
-        .filter((r) => !editableSet.has(r.targetId) && this.index.getSymbol(r.targetId)?.kind !== "test");
-      if (refs.length === 0) continue;
-      const sample = refs.slice(0, 5).map((r) => ({
-        id: r.targetId,
+      const merged = (await this.getMergedCallers(id)).filter((r) => {
+        if (r.id && editableSet.has(r.id)) return false;
+        if (r.id && this.index.getSymbol(r.id)?.kind === "test") return false;
+        if (!r.id && this.backend.isTestFile(r.file)) return false;
+        return true;
+      });
+      if (merged.length === 0) continue;
+      const sample = merged.slice(0, 5).map((r) => ({
+        id: r.id ?? `${r.file}:${r.line}`,
         file: r.file,
         line: r.line,
       }));
       const item: CallerSummaryItem = {
         id,
-        callers_count: refs.length,
+        callers_count: merged.length,
         sample,
-        truncated: refs.length > 5,
+        truncated: merged.length > 5,
       };
       const cost = estimateTokens(JSON.stringify(item));
       if (
@@ -515,7 +540,7 @@ export class Slicer {
   }
 
   private buildOutline(req: ExpandRequest): unknown {
-    const limit = req.limit ?? 80;
+    const limit = Math.min(req.limit ?? 45, 55);
     const offset = req.offset ?? 0;
 
     if (req.ids && req.ids.length > 0) {
@@ -639,7 +664,7 @@ export class Slicer {
       // Deduplicate enclosing_scope across items from the same file right at the source
       // so both compact and JSON consumers avoid N× repeated imports/class headers.
       const seenScopeByFile = new Map<string, { blocks: Set<string>; imports: Set<string> }>();
-      const items = rawItems.map((it) => {
+      let items = rawItems.map((it) => {
         if (!it.enclosing_scope) return it;
         let state = seenScopeByFile.get(it.file);
         if (!state) {
@@ -649,6 +674,22 @@ export class Slicer {
         const novel = deduplicateScopeBlocks(it.enclosing_scope, state.blocks, state.imports);
         return { ...it, enclosing_scope: novel.length > 0 ? novel : undefined };
       });
+      // Prevent MCP spill-to-disk (>9.2KB) when expanding giant (>160L) methods alongside others
+      const totalChars = items.reduce(
+        (acc, it) => acc + it.code.length + (it.enclosing_scope?.length ?? 0) + 80,
+        0
+      );
+      if (totalChars > 9200) {
+        items = items.map((it) => {
+          const lineCount = it.lines[1] - it.lines[0] + 1;
+          if (lineCount <= 160) return it;
+          const commentPrefix = this.backend.getLineCommentPrefix(it.file);
+          return {
+            ...it,
+            code: foldLargeSymbolCode(it.code, it.lines[0], it.id, it.file, [], commentPrefix),
+          };
+        });
+      }
       return { items };
     }
 
@@ -696,17 +737,18 @@ export class Slicer {
     sym: IndexedSymbol,
     omitLocalSymbolIds?: Set<string>
   ): Promise<EditableSliceItem> {
+    const rawScope = await this.backend.extractEnclosingScope(
+      sym,
+      this.index,
+      omitLocalSymbolIds
+    );
     return {
       id: sym.id,
       kind: sym.kind,
       file: sym.file,
       lines: [sym.startLine, sym.endLine],
       sha: sym.sha,
-      enclosing_scope: await this.backend.extractEnclosingScope(
-        sym,
-        this.index,
-        omitLocalSymbolIds
-      ),
+      enclosing_scope: rawScope ? compactEnclosingScope(rawScope) : undefined,
       code: sym.code,
     };
   }
@@ -735,20 +777,52 @@ export class Slicer {
       }
     }
 
+    out.sort(
+      (a, b) =>
+        a.file.localeCompare(b.file) ||
+        a.line - b.line ||
+        (a.id ?? "").localeCompare(b.id ?? "")
+    );
     return out;
   }
 
-  private async computeConnectedTargets(seedIds: string[]): Promise<string[]> {
+  private async computeConnectedTargets(
+    seedIds: string[],
+    explicitSeeds: Set<string> = new Set()
+  ): Promise<string[]> {
     const ordered: string[] = [...seedIds];
     const seen = new Set<string>(seedIds);
 
     for (const sId of seedIds) {
       const sym = this.index.getSymbol(sId);
-      if (!sym || !IMPLEMENTABLE_KINDS.has(sym.kind)) continue;
-      for (const implId of await this.backend.findImplementations(sym, this.index, 3)) {
-        if (!seen.has(implId)) {
-          seen.add(implId);
-          ordered.push(implId);
+      if (!sym) continue;
+      if (IMPLEMENTABLE_KINDS.has(sym.kind)) {
+        for (const implId of await this.backend.findImplementations(sym, this.index, 3)) {
+          if (!seen.has(implId)) {
+            seen.add(implId);
+            ordered.push(implId);
+          }
+        }
+      }
+      // Thin-wrapper callee promotion (query-discovered seeds only): if a seed is a tiny wrapper
+      // (<=15 lines, e.g. VisitAll -> All), promote up to 2 direct same-file callees in 1 shot.
+      if (!explicitSeeds.has(sId) && sym.endLine - sym.startLine + 1 <= 15 && sym.kind !== "test") {
+        let promoted = 0;
+        for (const refId of this.index.getReferences(sId)) {
+          if (promoted >= 2) break;
+          if (seen.has(refId)) continue;
+          const rSym = this.index.getSymbol(refId);
+          if (
+            rSym &&
+            rSym.file === sym.file &&
+            rSym.kind !== "test" &&
+            !CONTAINER_KINDS.has(rSym.kind) &&
+            this.index.getReferencedBy(refId).length <= 20
+          ) {
+            seen.add(refId);
+            ordered.push(refId);
+            promoted++;
+          }
         }
       }
     }
@@ -821,21 +895,41 @@ export class Slicer {
   } {
     const matches: Array<{ file: string; line: number; symbol?: string; text: string }> = [];
     const lowerQuery = query.toLowerCase();
+    let queryRegex: RegExp | undefined;
+    if (/[\\.*+?^${}()|[\]]/.test(query)) {
+      try {
+        queryRegex = new RegExp(query, "i");
+      } catch {
+        queryRegex = undefined;
+      }
+    }
     const globRegex = globFilter ? globToRegExp(globFilter) : undefined;
+    const isIgnored = createWorkspaceIgnoreMatcher(this.backend.rootDir);
+
+    const dirPriority = (name: string): number => {
+      const n = name.toLowerCase();
+      if (n === "src" || n === "crates" || n === "pkg" || n === "internal" || n === "cmd" || n === "app") return 0;
+      if (n === "deno" || n === "docs" || n === "examples" || n === "benchmarks" || n === "fixtures" || n === "tests" || n === "__tests__") return 2;
+      return 1;
+    };
 
     let truncated = false;
     const walk = (dir: string) => {
       if (truncated) return;
-      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => {
+        if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? 1 : -1;
+        return dirPriority(a.name) - dirPriority(b.name) || a.name.localeCompare(b.name);
+      });
       for (const e of entries) {
         if (truncated) return;
         if (WORKSPACE_IGNORED_DIRS.has(e.name)) continue;
         const full = path.join(dir, e.name);
+        const rel = toPosixRel(this.backend.rootDir, full);
+        if (isIgnored(rel, e.isDirectory())) continue;
         if (e.isDirectory()) {
           if (fs.existsSync(path.join(full, ".git"))) continue;
           walk(full);
         } else if (e.isFile()) {
-          const rel = toPosixRel(this.backend.rootDir, full);
           if (globRegex && !globRegex.test(rel)) continue;
           try {
             let text = this.backend.isSourceFile(rel)
@@ -852,7 +946,10 @@ export class Slicer {
             const hasIndexedSyms = this.index.getFileSymbols(rel).length > 0;
             for (let i = 0; i < lines.length; i++) {
               const lineText = lines[i];
-              if (lineText.toLowerCase().includes(lowerQuery)) {
+              const hit = queryRegex
+                ? queryRegex.test(lineText)
+                : lineText.toLowerCase().includes(lowerQuery);
+              if (hit) {
                 const enc = hasIndexedSyms
                   ? this.index.findEnclosingSymbol(rel, offset)
                   : undefined;
@@ -879,6 +976,45 @@ export class Slicer {
     walk(this.backend.rootDir);
     return { query, matches, truncated };
   }
+}
+
+function compactEnclosingScope(scope: string): string {
+  const lines = scope.split("\n");
+  if (lines.length <= 10) return scope;
+  // Collapse multi-line import/use blocks so verbose Rust/TS/Go imports don't starve editable bodies
+  const blocks = scope.split(/\n\n+/);
+  const outBlocks: string[] = [];
+  let totalLines = 0;
+  for (const block of blocks) {
+    const bLines = block.split("\n");
+    const first = bLines[0]?.trim() ?? "";
+    const isImportBlock =
+      first.startsWith("use ") ||
+      first.startsWith("import ") ||
+      first.startsWith("from ") ||
+      first.startsWith("#include");
+    if (isImportBlock && bLines.length > 4) {
+      // Collapse multi-line statement into compact lines (max 4 lines)
+      const collapsed = block
+        .replace(/\{\s*\n\s*/g, "{ ")
+        .replace(/\n\s*\}/g, " }")
+        .replace(/,\s*\n\s*/g, ", ")
+        .split("\n")
+        .map((l) => l.trimEnd())
+        .filter((l) => l.length > 0);
+      const kept = collapsed.slice(0, 4).map((l) => (l.length > 140 ? l.slice(0, 137) + "..." : l));
+      outBlocks.push(kept.join("\n"));
+      totalLines += kept.length;
+    } else if (totalLines + bLines.length <= 12) {
+      outBlocks.push(block);
+      totalLines += bLines.length;
+    } else {
+      const remain = Math.max(2, 12 - totalLines);
+      outBlocks.push(bLines.slice(0, remain).join("\n"));
+      totalLines += remain;
+    }
+  }
+  return outBlocks.join("\n\n");
 }
 
 function stripLeadingDocComments(code: string): string {
@@ -928,6 +1064,7 @@ function foldLargeSymbolCode(
   code: string,
   startLine: number,
   id: string,
+  file: string,
   queryTerms: string[],
   commentPrefix: string
 ): string {
@@ -989,8 +1126,12 @@ function foldLargeSymbolCode(
       while (j < n && keep[j] === 0) j++;
       const lStart = startLine + i;
       const lEnd = startLine + j - 1;
+      const hint =
+        n > 150
+          ? `expand(mode="raw", file="${file}", range=[${lStart}, ${lEnd}])`
+          : `expand(["${id}"], "body")`;
       out.push(
-        `  ${commentPrefix} ... L${lStart}-L${lEnd} folded (${j - i} lines; patch visible lines or expand(["${id}"], "body"))`
+        `  ${commentPrefix} ... L${lStart}-L${lEnd} folded (${j - i} lines; patch visible lines or ${hint})`
       );
       i = j;
     }

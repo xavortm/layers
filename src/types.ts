@@ -149,6 +149,7 @@ export interface CompactDiagnostic {
 export interface TestRunResult {
   test_scope: string;
   passed: boolean;
+  unverified?: boolean;
   summary: string;
   failures: string[];
 }
@@ -193,4 +194,20 @@ export interface UndoResponse {
   error?: string;
   restored_files: string[];
   conflicts?: string[];
+}
+
+export interface VerifyRequest {
+  files?: string[];
+  verify?: "types" | "tests" | "tests_all";
+}
+
+export interface VerifyResponse {
+  status: "ok" | "type_errors" | "test_failures" | "error";
+  error?: string;
+  files_checked: string[];
+  diagnostics: CompactDiagnostic[];
+  diagnostics_truncated?: boolean;
+  tests?: TestRunResult;
+  auto_expanded_callers: EditableSliceItem[];
+  remaining_broken_callers: number;
 }

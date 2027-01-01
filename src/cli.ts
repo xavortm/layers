@@ -114,13 +114,21 @@ async function main(): Promise<void> {
     return;
   }
 
-  const socketPath = await ensureDaemon(rootDir);
-
   if (cmd === "status") {
-    const res = await requestDaemon(socketPath, "GET", "/health");
-    outputAndExit(res);
+    if (!fs.existsSync(paths.socketPath)) {
+      console.log(JSON.stringify({ ok: false, running: false, rootDir }));
+      return;
+    }
+    try {
+      const res = await requestDaemon(paths.socketPath, "GET", "/health", undefined, 2000);
+      outputAndExit(res);
+    } catch {
+      console.log(JSON.stringify({ ok: false, running: false, rootDir }));
+    }
     return;
   }
+
+  const socketPath = await ensureDaemon(rootDir);
 
   // Only read stdin when --json isn't given AND the command needs stdin (prevents hangs on open non-TTY pipes)
   const hasCommandFlags = Object.keys(flags).some((k) => k !== "root" && k !== "json");

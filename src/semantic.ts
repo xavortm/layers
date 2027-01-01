@@ -26,6 +26,7 @@ export class SubwordVectorIndex {
   private normsDirty = true;
   private isTest: boolean[] = [];
   private isConstructor: boolean[] = [];
+  private freeSlots: number[] = [];
   private activeCount = 0;
 
   rebuild(symbols: IndexedSymbol[]): void {
@@ -39,6 +40,7 @@ export class SubwordVectorIndex {
     this.touchedBuf = new Int32Array(0);
     this.isTest = [];
     this.isConstructor = [];
+    this.freeSlots = [];
     this.activeCount = 0;
     this.normsDirty = true;
     this.upsertSymbols(symbols);
@@ -69,6 +71,7 @@ export class SubwordVectorIndex {
       if (docId < this.docNorms.length) this.docNorms[docId] = 0;
       this.isTest[docId] = false;
       this.isConstructor[docId] = false;
+      this.freeSlots.push(docId);
       this.activeCount = Math.max(0, this.activeCount - 1);
       this.normsDirty = true;
     }
@@ -82,8 +85,13 @@ export class SubwordVectorIndex {
 
     const vec = new Map<string, number>();
     for (const sym of symbols) {
-      const docId = this.docToId.length;
-      this.docToId.push(sym.id);
+      const reused = this.freeSlots.pop();
+      const docId = reused !== undefined ? reused : this.docToId.length;
+      if (reused !== undefined) {
+        this.docToId[docId] = sym.id;
+      } else {
+        this.docToId.push(sym.id);
+      }
       this.idToDoc.set(sym.id, docId);
       this.activeCount++;
 
@@ -104,11 +112,17 @@ export class SubwordVectorIndex {
         }
         p.set(docId, tf);
       }
-      this.docFeatureKeys.push(keys);
-      this.isTest.push(sym.kind === "test");
-      this.isConstructor.push(
-        sym.name.endsWith(".constructor") || sym.name.endsWith(".__init__")
-      );
+      const isTestSym = sym.kind === "test";
+      const isCtorSym = sym.name.endsWith(".constructor") || sym.name.endsWith(".__init__");
+      if (reused !== undefined) {
+        this.docFeatureKeys[docId] = keys;
+        this.isTest[docId] = isTestSym;
+        this.isConstructor[docId] = isCtorSym;
+      } else {
+        this.docFeatureKeys.push(keys);
+        this.isTest.push(isTestSym);
+        this.isConstructor.push(isCtorSym);
+      }
     }
     this.normsDirty = true;
   }
@@ -149,7 +163,11 @@ export class SubwordVectorIndex {
     this.docNorms = norms;
   }
 
-  search(query: string, limit = 12): Array<{ id: string; score: number }> {
+  search(
+    query: string,
+    limit = 12,
+    idFilter?: (id: string) => boolean
+  ): Array<{ id: string; score: number }> {
     if (this.activeCount === 0) return [];
     const qRaw = buildCharTrigramVector(query, 1.0);
     if (qRaw.size === 0) return [];
@@ -200,7 +218,7 @@ export class SubwordVectorIndex {
       if (this.isTest[docId]) score *= 0.65;
       if (!wantsConstructor && this.isConstructor[docId]) score *= 0.55;
       const symId = this.docToId[docId];
-      if (symId) out.push({ id: symId, score });
+      if (symId && (!idFilter || idFilter(symId))) out.push({ id: symId, score });
     }
 
     return out.sort((a, b) => b.score - a.score).slice(0, limit);

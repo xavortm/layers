@@ -568,33 +568,13 @@ export class UniversalBackend implements LanguageBackend {
     return { diagnostics: diags, truncated };
   }
 
-  async computeRename(sym: IndexedSymbol, newName: string): Promise<RenamePlan> {
-    const res = await this.rpc.call<{
-      ok: boolean;
-      error?: string;
-      totalLocations: number;
-      editsByFile?: Record<string, RenameEditSpan[]>;
-      fileHashes?: Record<string, string>;
-    }>("rename", { symbolId: sym.id, newName });
-
-    const editsByFile = new Map<string, RenameEditSpan[]>();
-    if (res.editsByFile) {
-      for (const [f, spans] of Object.entries(res.editsByFile)) {
-        editsByFile.set(path.resolve(f), spans);
-      }
-    }
-    const expectedFileHashes = new Map<string, string>();
-    if (res.fileHashes) {
-      for (const [f, h] of Object.entries(res.fileHashes)) {
-        expectedFileHashes.set(path.resolve(f), h);
-      }
-    }
+  async computeRename(sym: IndexedSymbol, _newName: string): Promise<RenamePlan> {
+    const lang = universalLangForPath(sym.file) ?? "universal";
     return {
-      ok: !!res.ok,
-      error: res.error,
-      totalLocations: res.totalLocations ?? 0,
-      editsByFile,
-      expectedFileHashes: expectedFileHashes.size > 0 ? expectedFileHashes : undefined,
+      ok: false,
+      error: `Semantic rename is disabled for Tree-sitter-only language '${lang}' to prevent text-based corruption of struct fields and shadowed locals. Compiler-backed rename is supported for TypeScript, Go, and Python.`,
+      totalLocations: 0,
+      editsByFile: new Map(),
     };
   }
 
@@ -682,8 +662,9 @@ export class UniversalBackend implements LanguageBackend {
 
     return {
       test_scope: `${mode} (${Array.from(langsToTest).join(", ") || "none"})`,
-      passed: true,
-      summary: "No configured native test runner matched; syntax verification passed",
+      passed: false,
+      unverified: true,
+      summary: "No configured native test runner matched; tests were not executed (syntax-only)",
       failures: [],
     };
   }

@@ -23,7 +23,7 @@ import {
   universalLangForPath,
 } from "./universal-backend.js";
 import { CompactDiagnostic, IndexedSymbol, TestRunResult } from "./types.js";
-import { canonicalRoot, WORKSPACE_IGNORED_DIRS } from "./util.js";
+import { canonicalRoot, createWorkspaceIgnoreMatcher, toPosixRel, WORKSPACE_IGNORED_DIRS } from "./util.js";
 
 export type DetectedLanguage = "typescript" | "go" | "python" | UniversalLanguage;
 
@@ -53,12 +53,13 @@ export function detectWorkspaceLanguages(rootDir: string): DetectedLanguage[] {
   if (fs.existsSync(path.join(rootDir, "Package.swift"))) foundUniversal.add("swift");
   if (fs.existsSync(path.join(rootDir, "build.zig"))) foundUniversal.add("zig");
 
-  // Bounded walk (depth <= 4, max 500 entries) to detect languages in config-less or polyglot repos
+  // Respect .gitignore and walk broadly (depth <= 8, max 10,000 entries) to detect all languages
+  const isIgnored = createWorkspaceIgnoreMatcher(rootDir);
   let visited = 0;
   let tsFiles = 0;
   let jsFiles = 0;
   const walk = (dir: string, depth: number) => {
-    if (depth > 4 || visited >= 500) return;
+    if (depth > 8 || visited >= 10_000) return;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -66,9 +67,11 @@ export function detectWorkspaceLanguages(rootDir: string): DetectedLanguage[] {
       return;
     }
     for (const e of entries) {
-      if (visited >= 500) return;
+      if (visited >= 10_000) return;
       if (WORKSPACE_IGNORED_DIRS.has(e.name) || e.name.startsWith(".")) continue;
       const full = path.join(dir, e.name);
+      const rel = toPosixRel(rootDir, full);
+      if (isIgnored(rel, e.isDirectory())) continue;
       if (e.isDirectory()) {
         if (fs.existsSync(path.join(full, ".git"))) continue;
         walk(full, depth + 1);
@@ -94,9 +97,19 @@ export function detectWorkspaceLanguages(rootDir: string): DetectedLanguage[] {
   };
   walk(rootDir, 0);
 
-  // Only suppress JS when tsconfig.json is present and TS is the primary JS-ecosystem language
-  const hasTsConfig = fs.existsSync(path.join(rootDir, "tsconfig.json"));
-  if (hasTsConfig && tsFiles >= jsFiles) {
+  // Only suppress universal JS backend when tsconfig.json explicitly enables allowJs
+  // (otherwise mixed TS+JS repos would silently drop all .js/.jsx files!).
+  const tsConfigPath = path.join(rootDir, "tsconfig.json");
+  let tsAllowsJs = false;
+  if (fs.existsSync(tsConfigPath)) {
+    try {
+      const rawTsConfig = fs.readFileSync(tsConfigPath, "utf8");
+      tsAllowsJs = /"allowJs"\s*:\s*true\b/.test(rawTsConfig);
+    } catch {
+      tsAllowsJs = false;
+    }
+  }
+  if (tsAllowsJs && tsFiles >= jsFiles) {
     foundUniversal.delete("javascript");
   }
 

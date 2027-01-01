@@ -506,18 +506,18 @@ describe("layers Python codebase support", () => {
     daemon.host.dispose();
     daemons.pop();
 
-    const statusOut = execFileSync(process.execPath, [CLI_PATH, "status", "--root", dir], {
-      encoding: "utf8",
-      timeout: 15_000,
-    });
-    assert.match(statusOut, /python/i);
-
     const sliceOut = execFileSync(
       process.execPath,
       [CLI_PATH, "slice", "--root", dir, "--query", "compute_metric_42"],
       { encoding: "utf8", timeout: 15_000 }
     );
     assert.match(sliceOut, /compute_metric_42/);
+
+    const statusOut = execFileSync(process.execPath, [CLI_PATH, "status", "--root", dir], {
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    assert.match(statusOut, /python/i);
 
     execFileSync(process.execPath, [CLI_PATH, "stop", "--root", dir], {
       encoding: "utf8",

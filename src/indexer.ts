@@ -434,7 +434,11 @@ export class SymbolIndex {
    * (e.g. "ZodStringCheck", "ZodString._parse", or paired "ZodString _parse")
    * from a query so explicitly named symbols never get buried by BM25 length bias.
    */
-  searchExactIdentifiers(query: string, limit = 12): Array<{ id: string; score: number }> {
+  searchExactIdentifiers(
+    query: string,
+    limit = 12,
+    fileFilter?: (relFile: string) => boolean
+  ): Array<{ id: string; score: number }> {
     const rawIdents = query.match(/[A-Za-z_$][A-Za-z0-9_$.]*/g) ?? [];
     if (rawIdents.length === 0) return [];
 
@@ -442,6 +446,7 @@ export class SymbolIndex {
     const addScore = (id: string, delta: number) => {
       const sym = this.symbols.get(id);
       if (!sym) return;
+      if (fileFilter && !fileFilter(sym.file)) return;
       let mult = 1.0;
       if (sym.kind === "test") mult *= 0.55;
       else if (sym.kind === "const" && !sym.exported && this.backend.isTestFile(sym.file)) {
@@ -576,24 +581,19 @@ export class SymbolIndex {
     limit = 10,
     fileFilter?: (relFile: string) => boolean
   ): Array<{ id: string; score: number }> {
-    const fetchLimit = fileFilter ? Math.max(limit * 6, 60) : limit * 2;
-    const exact = this.searchExactIdentifiers(query, fetchLimit);
-    const bm25 = this.searchBM25(query, fetchLimit);
-    const subword = this.subwordIndex.search(query, fetchLimit);
-
-    const filterList = (list: Array<{ id: string; score: number }>) => {
-      if (!fileFilter) return list;
-      return list.filter((item) => {
-        const s = this.symbols.get(item.id);
-        return s ? fileFilter(s.file) : false;
-      });
-    };
+    const fetchLimit = limit * 2;
+    const idFilter = fileFilter
+      ? (id: string) => {
+          const s = this.symbols.get(id);
+          return s ? fileFilter(s.file) : false;
+        }
+      : undefined;
+    const fExact = this.searchExactIdentifiers(query, fetchLimit, fileFilter);
+    const fBm25 = this.searchBM25(query, fetchLimit, fileFilter);
+    const fSubword = this.subwordIndex.search(query, fetchLimit, idFilter);
 
     const lists: Array<Array<{ id: string; score: number }>> = [];
     const weights: number[] = [];
-    const fExact = filterList(exact);
-    const fBm25 = filterList(bm25);
-    const fSubword = filterList(subword);
     if (fExact.length > 0) {
       lists.push(fExact);
       weights.push(1.8);
@@ -640,7 +640,11 @@ export class SymbolIndex {
       .slice(0, limit);
   }
 
-  searchBM25(query: string, limit = 10): Array<{ id: string; score: number }> {
+  searchBM25(
+    query: string,
+    limit = 10,
+    fileFilter?: (relFile: string) => boolean
+  ): Array<{ id: string; score: number }> {
     const terms = Array.from(new Set(tokenizeForSearch(query)));
     if (terms.length === 0) return [];
 
@@ -658,6 +662,10 @@ export class SymbolIndex {
       const idf = Math.log(1 + (N - docFreq + 0.5) / (docFreq + 0.5));
 
       for (const [id, tf] of posting) {
+        if (fileFilter) {
+          const sym = this.symbols.get(id);
+          if (!sym || !fileFilter(sym.file)) continue;
+        }
         const dl = this.docLengths.get(id) ?? 1;
         const num = tf * (k1 + 1);
         const den = tf + k1 * (1 - b + b * (dl / this.avgDocLen));

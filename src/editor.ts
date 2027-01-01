@@ -1,8 +1,8 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { LanguageBackend } from "./backend.js";
 import { CoverageIndexResult, DynamicCoverageMap } from "./coverage.js";
+import { ensureSecureStateDir, getDaemonStateDir } from "./daemon.js";
 import { SymbolIndex } from "./indexer.js";
 import { Slicer } from "./slicer.js";
 import {
@@ -14,6 +14,8 @@ import {
   RefactorResponse,
   UndoRequest,
   UndoResponse,
+  VerifyRequest,
+  VerifyResponse,
 } from "./types.js";
 import { fullSha, reindentReplacement, toAbsPath, toPosixRel } from "./util.js";
 
@@ -55,7 +57,7 @@ export class Editor {
     private slicer: Slicer
   ) {
     const hash = fullSha(this.backend.rootDir).slice(0, 16);
-    this.snapshotStorePath = path.join(os.tmpdir(), "layersd", `${hash}-snapshots.json`);
+    this.snapshotStorePath = path.join(getDaemonStateDir(), `${hash}-snapshots.json`);
     this.loadPersistedSnapshots();
   }
 
@@ -559,6 +561,148 @@ export class Editor {
     };
   }
 
+  async verifyFiles(req: VerifyRequest): Promise<VerifyResponse> {
+    const { response, pendingTests } = await this.verifyFilesSyncPhase(req);
+    if (!pendingTests) return response;
+    return this.finalizeVerifyTests(response, pendingTests);
+  }
+
+  async verifyFilesSyncPhase(req: VerifyRequest): Promise<{
+    response: VerifyResponse;
+    pendingTests?: PendingTestVerification;
+  }> {
+    const verify = req.verify ?? "types";
+    const touchedAbs: string[] = [];
+    const seenAbs = new Set<string>();
+    const editedSymbolIds = new Set<string>();
+    const preCallerFiles = new Set<string>();
+
+    if (req.files && req.files.length > 0) {
+      for (const f of req.files) {
+        if (!f || !f.trim()) continue;
+        let abs: string;
+        try {
+          abs = toAbsPath(this.backend.rootDir, f.trim());
+        } catch (err: unknown) {
+          return {
+            response: {
+              status: "error",
+              error: err instanceof Error ? err.message : String(err),
+              files_checked: [],
+              diagnostics: [],
+              auto_expanded_callers: [],
+              remaining_broken_callers: 0,
+            },
+          };
+        }
+        if (seenAbs.has(abs)) continue;
+        seenAbs.add(abs);
+        const rel = toPosixRel(this.backend.rootDir, abs);
+        for (const sym of this.index.getFileSymbols(rel)) {
+          editedSymbolIds.add(sym.id);
+          for (const r of this.index.getReferencedBy(sym.id)) {
+            preCallerFiles.add(toAbsPath(this.backend.rootDir, r.file));
+          }
+        }
+        if (fs.existsSync(abs)) {
+          const diskText = fs.readFileSync(abs, "utf8");
+          await this.backend.notifyFileChanged(abs, diskText);
+        } else {
+          await this.backend.notifyFileChanged(abs);
+        }
+        this.coverage.invalidateFile(rel);
+        touchedAbs.push(abs);
+      }
+      if (touchedAbs.length > 0) {
+        await this.index.refreshAfterEdit(touchedAbs);
+        for (const abs of touchedAbs) {
+          const rel = toPosixRel(this.backend.rootDir, abs);
+          for (const sym of this.index.getFileSymbols(rel)) {
+            editedSymbolIds.add(sym.id);
+          }
+        }
+      }
+    }
+
+    const filesToCheck =
+      touchedAbs.length > 0
+        ? await this.collectFilesToTypecheck(touchedAbs, editedSymbolIds, preCallerFiles)
+        : await this.backend.getProjectFiles();
+
+    const { diagnostics, truncated: diagnosticsTruncated } =
+      await this.backend.collectDiagnostics(filesToCheck, this.index);
+
+    const brokenCallerIds: string[] = [];
+    const seenBroken = new Set<string>();
+    for (const d of diagnostics) {
+      if (d.symbol && !editedSymbolIds.has(d.symbol) && !seenBroken.has(d.symbol)) {
+        seenBroken.add(d.symbol);
+        brokenCallerIds.push(d.symbol);
+      }
+    }
+    const autoExpanded: EditableSliceItem[] = [];
+    for (const id of brokenCallerIds.slice(0, 5)) {
+      const sym = this.index.getSymbol(id);
+      if (sym) autoExpanded.push(await this.slicer.toEditableItem(sym));
+    }
+    const remainingBroken = Math.max(0, brokenCallerIds.length - autoExpanded.length);
+
+    const filesChecked = filesToCheck.map((f) => toPosixRel(this.backend.rootDir, f));
+    if (diagnostics.length > 0) {
+      return {
+        response: {
+          status: "type_errors",
+          files_checked: filesChecked,
+          diagnostics,
+          diagnostics_truncated: diagnosticsTruncated || undefined,
+          auto_expanded_callers: autoExpanded,
+          remaining_broken_callers: remainingBroken,
+        },
+      };
+    }
+
+    const baseResponse: VerifyResponse = {
+      status: "ok",
+      files_checked: filesChecked,
+      diagnostics: [],
+      auto_expanded_callers: [],
+      remaining_broken_callers: 0,
+    };
+
+    if (verify === "tests" || verify === "tests_all") {
+      return {
+        response: baseResponse,
+        pendingTests: { mode: verify, touchedAbs, editedSymbolIds },
+      };
+    }
+
+    return { response: baseResponse };
+  }
+
+  async finalizeVerifyTests(
+    baseResponse: VerifyResponse,
+    pending: PendingTestVerification
+  ): Promise<VerifyResponse> {
+    const testResult = await this.backend.runTests(
+      pending.mode,
+      pending.touchedAbs,
+      pending.editedSymbolIds,
+      this.index,
+      this.coverage
+    );
+    if (!testResult.passed) {
+      return {
+        ...baseResponse,
+        status: "test_failures",
+        tests: testResult,
+      };
+    }
+    return {
+      ...baseResponse,
+      tests: testResult,
+    };
+  }
+
   private async collectFilesToTypecheck(
     touchedAbs: string[],
     editedSymbolIds: Set<string>,
@@ -773,7 +917,7 @@ export class Editor {
 
   private persistSnapshots(): void {
     try {
-      fs.mkdirSync(path.dirname(this.snapshotStorePath), { recursive: true });
+      ensureSecureStateDir(path.dirname(this.snapshotStorePath));
       const serialized = {
         seq: this.snapshotSeq,
         snapshots: this.snapshots.map((s) => ({
@@ -783,7 +927,12 @@ export class Editor {
         })),
       };
       const tmp = `${this.snapshotStorePath}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(serialized), "utf8");
+      fs.writeFileSync(tmp, JSON.stringify(serialized), { encoding: "utf8", mode: 0o600 });
+      try {
+        fs.chmodSync(tmp, 0o600);
+      } catch {
+        // best-effort
+      }
       fs.renameSync(tmp, this.snapshotStorePath);
     } catch {
       // Best-effort persistence

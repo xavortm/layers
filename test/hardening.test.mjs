@@ -454,4 +454,75 @@ test("slow store check", async () => {
       `Expected /slice to stay responsive during slow test run (<250ms), took ${sliceElapsed}ms`
     );
   });
+
+  it("verifies pre-truncation fileFilter, SubwordVectorIndex slot reuse, layers_verify broken callers, .gitignore, and mixed TS+JS", async () => {
+    const dir = makeHardeningRepo();
+    dirs.push(dir);
+
+    // 1. Add 80 parseItem* functions in src/bulk.ts + 1 parseTarget in src/target.ts
+    const bulkLines = [];
+    for (let i = 0; i < 80; i++) {
+      bulkLines.push(`export function parseItem${i}(x: string): string { return x + "${i}"; }`);
+    }
+    fs.writeFileSync(path.join(dir, "src/bulk.ts"), bulkLines.join("\n") + "\n");
+    fs.writeFileSync(
+      path.join(dir, "src/target.ts"),
+      `export function parseTarget(x: string): string { return x.trim(); }\n`
+    );
+    // 2. Add a .js file alongside default tsconfig.json (without allowJs) + .gitignore
+    fs.writeFileSync(
+      path.join(dir, "src/legacy.js"),
+      `export function legacyHelper(v) { return v + 1; }\n`
+    );
+    fs.writeFileSync(path.join(dir, ".gitignore"), `generated/\n*.gen.ts\n`);
+    fs.mkdirSync(path.join(dir, "generated"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "generated/noise.ts"), `export const NOISE_TOKEN = 1;\n`);
+
+    const daemon = new LayersDaemon(dir, 0);
+    daemons.push(daemon);
+    await daemon.ready();
+
+    // Mixed TS+JS: legacy.js must be indexed!
+    assert.ok(
+      daemon.index.getSymbol("src/legacy.js::legacyHelper"),
+      "Mixed TS+JS repo must not drop .js files when tsconfig lacks allowJs"
+    );
+
+    // Pre-truncation fileFilter: searching "parse" filtered to target.ts MUST find parseTarget
+    const filteredHits = daemon.index.searchHybrid("parse", 10, (f) => f === "src/target.ts");
+    assert.ok(
+      filteredHits.some((h) => h.id === "src/target.ts::parseTarget"),
+      `Expected parseTarget with fileFilter, got ${JSON.stringify(filteredHits)}`
+    );
+
+    // .gitignore respected in grepWorkspace
+    const grepRes = await daemon.slicer.expand({ mode: "grep", query: "NOISE_TOKEN" });
+    assert.equal(grepRes.matches.length, 0, "Ignored generated/ dir must be skipped by grep");
+
+    // layers_verify: mutate src/store.ts on disk directly (native edit_file style) to break OrderService
+    const storePath = path.join(dir, "src/store.ts");
+    const origStore = fs.readFileSync(storePath, "utf8");
+    fs.writeFileSync(
+      storePath,
+      origStore.replace("save(id: string, amount: number): void", "save(id: string, amount: number, currency: string): void")
+    );
+    const verifyRes = await daemon.editor.verifyFiles({
+      files: ["src/store.ts"],
+      verify: "types",
+    });
+    assert.equal(verifyRes.status, "type_errors", JSON.stringify(verifyRes));
+    assert.ok(verifyRes.diagnostics.length >= 1);
+    assert.ok(
+      verifyRes.auto_expanded_callers.some((c) => c.id === "src/service.ts::OrderService.placeOrder"),
+      `Expected broken caller OrderService.placeOrder auto-expanded, got ${JSON.stringify(verifyRes.auto_expanded_callers.map((c) => c.id))}`
+    );
+
+    // Restore and verify clean
+    fs.writeFileSync(storePath, origStore);
+    const cleanVerify = await daemon.editor.verifyFiles({
+      files: ["src/store.ts"],
+      verify: "types",
+    });
+    assert.equal(cleanVerify.status, "ok", JSON.stringify(cleanVerify));
+  });
 });

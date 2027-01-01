@@ -76,6 +76,7 @@ pub struct UniversalWorkspace {
     pub sym_to_file: HashMap<String, (String, usize)>,
     pub exported_by_name: HashMap<String, Vec<String>>, // name -> [sym_id]
     pub all_by_name: HashMap<String, Vec<String>>,      // name -> [sym_id] (all top-level + container)
+    pub method_by_short_name: HashMap<String, Vec<String>>, // short method name -> [sym_id] (cross-file method resolution)
     pub resolved_impl_relations: Vec<(LangId, String, String)>, // (lang, base_or_trait_name, impl_sym_id)
 }
 
@@ -90,6 +91,7 @@ impl UniversalWorkspace {
             sym_to_file: HashMap::new(),
             exported_by_name: HashMap::new(),
             all_by_name: HashMap::new(),
+            method_by_short_name: HashMap::new(),
             resolved_impl_relations: Vec::new(),
         };
         ws.scan_all_files();
@@ -189,6 +191,7 @@ impl UniversalWorkspace {
         self.sym_to_file.clear();
         self.exported_by_name.clear();
         self.all_by_name.clear();
+        self.method_by_short_name.clear();
         self.resolved_impl_relations.clear();
 
         let mut keys: Vec<String> = self.files.keys().cloned().collect();
@@ -207,6 +210,14 @@ impl UniversalWorkspace {
                     if sym.exported && !fe.is_test {
                         self.exported_by_name
                             .entry(sym.name.clone())
+                            .or_default()
+                            .push(sym.id.clone());
+                    }
+                } else if sym.kind == "method" && !fe.is_test {
+                    let short = sym.name.rsplit('.').next().unwrap_or(&sym.name);
+                    if short.len() >= 3 {
+                        self.method_by_short_name
+                            .entry(short.to_string())
                             .or_default()
                             .push(sym.id.clone());
                     }
@@ -292,7 +303,7 @@ impl UniversalWorkspace {
             return Some(fe.symbols[idx].id.clone());
         }
         // 3. Imported or unique workspace symbol of the same language (filter by language BEFORE falling back to all_by_name)
-        let same_lang: Vec<&String> = [
+        let same_lang: Option<Vec<&String>> = [
             self.exported_by_name.get(ident),
             self.all_by_name.get(ident),
         ]
@@ -312,35 +323,94 @@ impl UniversalWorkspace {
                 })
                 .collect::<Vec<&String>>()
         })
-        .find(|v| !v.is_empty())?;
-        if same_lang.len() == 1 {
-            return Some(same_lang[0].clone());
-        }
-        // Prefer candidate whose file stem appears in fe.import_tokens; only fall back to ident match if unambiguous
-        if !fe.import_tokens.is_empty() {
-            let mut stem_matches: Vec<&String> = Vec::new();
-            let mut ident_matches: Vec<&String> = Vec::new();
-            for sid in &same_lang {
-                if let Some((rel, _)) = self.sym_to_file.get(*sid) {
-                    let stem = rel
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(rel)
-                        .split('.')
-                        .next()
-                        .unwrap_or("");
-                    if !stem.is_empty() && fe.import_tokens.contains(stem) {
-                        stem_matches.push(*sid);
-                    } else if fe.import_tokens.contains(ident) {
-                        ident_matches.push(*sid);
+        .find(|v| !v.is_empty());
+
+        if let Some(same_lang) = same_lang {
+            if same_lang.len() == 1 {
+                return Some(same_lang[0].clone());
+            }
+            // Prefer candidate whose file stem appears in fe.import_tokens; only fall back to ident match if unambiguous
+            if !fe.import_tokens.is_empty() {
+                let mut stem_matches: Vec<&String> = Vec::new();
+                let mut ident_matches: Vec<&String> = Vec::new();
+                for sid in &same_lang {
+                    if let Some((rel, _)) = self.sym_to_file.get(*sid) {
+                        let stem = rel
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(rel)
+                            .split('.')
+                            .next()
+                            .unwrap_or("");
+                        if !stem.is_empty() && fe.import_tokens.contains(stem) {
+                            stem_matches.push(*sid);
+                        } else if fe.import_tokens.contains(ident) {
+                            ident_matches.push(*sid);
+                        }
                     }
                 }
+                if stem_matches.len() == 1 {
+                    return Some(stem_matches[0].clone());
+                }
+                if stem_matches.is_empty() && ident_matches.len() == 1 {
+                    return Some(ident_matches[0].clone());
+                }
             }
-            if stem_matches.len() == 1 {
-                return Some(stem_matches[0].clone());
-            }
-            if stem_matches.is_empty() && ident_matches.len() == 1 {
-                return Some(ident_matches[0].clone());
+            return None;
+        }
+
+        // 4. Cross-file method resolution for distinctive method names (e.g. Rust `Stats::add_matched_lines`)
+        const GENERIC_METHODS: &[&str] = &[
+            "new", "default", "clone", "fmt", "from", "into", "len", "is_empty", "get", "set",
+            "push", "pop", "iter", "next", "drop", "cmp", "hash", "as_ref", "deref", "build",
+            "run", "write", "read", "flush", "close", "clear", "reset", "start", "stop", "init",
+            "add", "sub", "mul", "div", "min", "max", "map", "filter", "collect", "unwrap",
+        ];
+        if ident.len() >= 4 && !GENERIC_METHODS.contains(&ident) {
+            if let Some(mcands) = self.method_by_short_name.get(ident) {
+                let same_lang_methods: Vec<&String> = mcands
+                    .iter()
+                    .filter(|sid| {
+                        self.sym_to_file
+                            .get(*sid)
+                            .and_then(|(rel, _)| self.files.get(rel))
+                            .map(|tfe| tfe.lang == fe.lang)
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                if same_lang_methods.len() == 1 {
+                    return Some(same_lang_methods[0].clone());
+                }
+                if same_lang_methods.len() > 1 && same_lang_methods.len() <= 6 {
+                    // Disambiguate by same directory/crate or imported file stem
+                    let cur_dir = fe.rel_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                    let mut dir_matches: Vec<&String> = Vec::new();
+                    let mut import_matches: Vec<&String> = Vec::new();
+                    for sid in &same_lang_methods {
+                        if let Some((rel, _)) = self.sym_to_file.get(*sid) {
+                            let tdir = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                            if !cur_dir.is_empty() && tdir == cur_dir {
+                                dir_matches.push(*sid);
+                            }
+                            let stem = rel
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(rel)
+                                .split('.')
+                                .next()
+                                .unwrap_or("");
+                            if !stem.is_empty() && fe.import_tokens.contains(stem) {
+                                import_matches.push(*sid);
+                            }
+                        }
+                    }
+                    if import_matches.len() == 1 {
+                        return Some(import_matches[0].clone());
+                    }
+                    if dir_matches.len() == 1 {
+                        return Some(dir_matches[0].clone());
+                    }
+                }
             }
         }
         None

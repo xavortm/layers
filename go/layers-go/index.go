@@ -363,6 +363,68 @@ func (ws *Workspace) extractFileSymbols(fe *FileEntry) []IndexedSymbol {
 					continue
 				}
 				code := fe.Content[startByte:endByte]
+				isIotaEnum := d.Tok == token.CONST && d.Lparen.IsValid() && strings.Contains(code, "iota")
+
+				// For non-iota grouped const (...) / var (...) blocks (e.g. fasthttp headers.go / strings.go),
+				// index each ValueSpec individually so all 100+ constants/vars are discoverable.
+				if d.Lparen.IsValid() && len(d.Specs) > 1 && !isIotaEnum {
+					for _, spec := range d.Specs {
+						vs, ok := spec.(*ast.ValueSpec)
+						if !ok {
+							continue
+						}
+						var specIdents []*ast.Ident
+						for _, n := range vs.Names {
+							if n.Name != "_" {
+								specIdents = append(specIdents, n)
+							}
+						}
+						if len(specIdents) == 0 {
+							continue
+						}
+						sStart := offsetOf(vs.Pos())
+						if vs.Doc != nil && len(vs.Doc.List) > 0 {
+							ds := offsetOf(vs.Doc.Pos())
+							if ds < sStart {
+								sStart = ds
+							}
+						}
+						sEnd := offsetOf(vs.End())
+						if vs.Comment != nil && len(vs.Comment.List) > 0 {
+							ce := offsetOf(vs.Comment.End())
+							if ce > sEnd {
+								sEnd = ce
+							}
+						}
+						if sStart < 0 || sEnd > len(fe.Content) || sStart > sEnd {
+							continue
+						}
+						sCode := fe.Content[sStart:sEnd]
+						pStart := f.Position(token.Pos(f.Base() + sStart))
+						pEnd := f.Position(token.Pos(f.Base() + sEnd))
+						firstName := specIdents[0].Name
+						sig := firstLineTruncated(sCode, 140)
+						id := uniqueID(fe.RelPath + "::" + firstName)
+						addSym(IndexedSymbol{
+							ID:        id,
+							Kind:      "const",
+							Name:      firstName,
+							File:      fe.RelPath,
+							Start:     fe.byteToUTF16(sStart),
+							End:       fe.byteToUTF16(sEnd),
+							NameStart: fe.byteToUTF16(offsetOf(specIdents[0].Pos())),
+							StartLine: pStart.Line,
+							EndLine:   pEnd.Line,
+							Column:    pStart.Column - 1,
+							Sha:       shortSha(sCode),
+							Signature: sig,
+							Code:      sCode,
+							Exported:  ast.IsExported(firstName),
+						}, specIdents)
+					}
+					continue
+				}
+
 				posStart := f.Position(token.Pos(f.Base() + startByte))
 				posEnd := f.Position(token.Pos(f.Base() + endByte))
 
@@ -381,7 +443,7 @@ func (ws *Workspace) extractFileSymbols(fe *FileEntry) []IndexedSymbol {
 				}
 				firstName := allIdents[0].Name
 				kind := "const"
-				if d.Tok == token.CONST && d.Lparen.IsValid() && strings.Contains(code, "iota") {
+				if isIotaEnum {
 					kind = "enum"
 				}
 				sig := firstLineTruncated(code, 140)

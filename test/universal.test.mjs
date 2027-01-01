@@ -179,14 +179,14 @@ describe("layers Universal Rust Tree-sitter support (13 languages)", () => {
     const undoRes = await daemon.editor.undo({ snapshot_id: typeErrRes.snapshot_id });
     assert.equal(undoRes.status, "ok");
 
-    // 3. Multi-file AST-scoped rename (`DEFAULT_FEE` -> `BASE_FEE`) + `cargo test`!
+    // 3. Tree-sitter-only rename is safely disabled to prevent struct-field/local corruption; `cargo test` passes!
     const renRes = await daemon.editor.refactor({
       op: "rename",
       id: "src/lib.rs::DEFAULT_FEE",
       new_name: "BASE_FEE",
     });
-    assert.equal(renRes.status, "ok", `Rename failed: ${JSON.stringify(renRes)}`);
-    assert.ok(renRes.locations_renamed >= 3);
+    assert.equal(renRes.status, "error", `Expected Tree-sitter rename to be safely disabled, got: ${JSON.stringify(renRes)}`);
+    assert.ok(renRes.error?.includes("disabled"), `Expected disabled error, got: ${renRes.error}`);
 
     const testRun = await daemon.host.runTests(
       "tests_all",

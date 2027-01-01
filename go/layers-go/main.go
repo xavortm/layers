@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -21,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -331,9 +333,11 @@ func (ws *Workspace) startExportMapAsync() {
 			if mod.RelDir != "" {
 				modDir = filepath.Join(ws.RootDir, filepath.FromSlash(mod.RelDir))
 			}
-			cmd := exec.Command("go", "list", "-e", "-export", "-deps", "-json", "./...")
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			cmd := exec.CommandContext(ctx, "go", "list", "-e", "-export", "-deps", "-json", "./...")
 			cmd.Dir = modDir
 			out, err := cmd.Output()
+			cancel()
 			if err != nil || len(out) == 0 {
 				continue
 			}
@@ -759,7 +763,12 @@ func writeResp(w *bufio.Writer, resp RPCResponse) {
 	_ = w.Flush()
 }
 
-func (ws *Workspace) handleRPC(req RPCRequest) RPCResponse {
+func (ws *Workspace) handleRPC(req RPCRequest) (resp RPCResponse) {
+	defer func() {
+		if r := recover(); r != nil {
+			resp = RPCResponse{ID: req.ID, Error: fmt.Sprintf("layers-go panic in %s: %v", req.Method, r)}
+		}
+	}()
 	switch req.Method {
 	case "project_files":
 		files := make([]string, 0, len(ws.Files))

@@ -15,6 +15,7 @@ import {
   RefactorRequest,
   SliceRequest,
   UndoRequest,
+  VerifyRequest,
 } from "./types.js";
 import { AsyncMutex, canonicalRoot, fullSha, getBuildStamp, WORKSPACE_IGNORED_DIRS } from "./util.js";
 
@@ -28,10 +29,28 @@ export interface DaemonPaths {
   pidPath: string;
 }
 
+export function getDaemonStateDir(): string {
+  const xdg = process.env.XDG_RUNTIME_DIR?.trim();
+  if (xdg) {
+    return path.join(xdg, "layersd");
+  }
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+  return path.join(os.tmpdir(), `layersd-${uid}`);
+}
+
+export function ensureSecureStateDir(stateDir: string): void {
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(stateDir, 0o700);
+  } catch {
+    // Best-effort on platforms without POSIX chmod
+  }
+}
+
 export function getDaemonPaths(rootDir: string): DaemonPaths {
   const root = canonicalRoot(rootDir);
   const hash = fullSha(root).slice(0, 16);
-  const stateDir = path.join(os.tmpdir(), "layersd");
+  const stateDir = getDaemonStateDir();
   return {
     stateDir,
     socketPath: path.join(stateDir, `${hash}.sock`),
@@ -80,7 +99,7 @@ export class LayersDaemon {
   async start(): Promise<void> {
     await this.ready();
     const paths = getDaemonPaths(this.rootDir);
-    fs.mkdirSync(paths.stateDir, { recursive: true });
+    ensureSecureStateDir(paths.stateDir);
 
     if (fs.existsSync(paths.socketPath)) {
       const alive = await isSocketAlive(paths.socketPath);
@@ -101,7 +120,12 @@ export class LayersDaemon {
     await new Promise<void>((resolve, reject) => {
       this.server!.once("error", reject);
       this.server!.listen(paths.socketPath, () => {
-        fs.writeFileSync(paths.pidPath, String(process.pid), "utf8");
+        try {
+          fs.chmodSync(paths.socketPath, 0o600);
+        } catch {
+          // best-effort
+        }
+        fs.writeFileSync(paths.pidPath, String(process.pid), { encoding: "utf8", mode: 0o600 });
         resolve();
       });
     });
@@ -289,6 +313,16 @@ export class LayersDaemon {
         );
         const finalResult = pendingTests
           ? await this.editor.finalizeTests(response, pendingTests)
+          : response;
+        return sendJson(200, finalResult);
+      }
+
+      if (req.method === "POST" && url === "/verify") {
+        const { response, pendingTests } = await this.mutex.run(async () =>
+          this.editor.verifyFilesSyncPhase(payload as VerifyRequest)
+        );
+        const finalResult = pendingTests
+          ? await this.editor.finalizeVerifyTests(response, pendingTests)
           : response;
         return sendJson(200, finalResult);
       }

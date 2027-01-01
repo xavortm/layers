@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { getDaemonPaths } from "./daemon.js";
+import { ensureSecureStateDir, getDaemonPaths } from "./daemon.js";
 import {
   ApplyEditsResponse,
   EditableSliceItem,
@@ -11,6 +11,7 @@ import {
   RefactorResponse,
   SliceResponse,
   UndoResponse,
+  VerifyResponse,
 } from "./types.js";
 import { canonicalRoot, deduplicateScopeBlocks, getBuildStamp } from "./util.js";
 
@@ -47,16 +48,16 @@ function readRegistry(stateDir: string): Record<string, DaemonRegistryEntry> {
 }
 
 function writeRegistry(stateDir: string, reg: Record<string, DaemonRegistryEntry>): void {
-  fs.mkdirSync(stateDir, { recursive: true });
+  ensureSecureStateDir(stateDir);
   const target = registryPath(stateDir);
   const uniq = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
   const tmp = `${target}.${uniq}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(reg, null, 2), "utf8");
+  fs.writeFileSync(tmp, JSON.stringify(reg, null, 2), { encoding: "utf8", mode: 0o600 });
   fs.renameSync(tmp, target);
 }
 
 async function withRegistryLock(stateDir: string, fn: () => Promise<void>): Promise<void> {
-  fs.mkdirSync(stateDir, { recursive: true });
+  ensureSecureStateDir(stateDir);
   const lockPath = path.join(stateDir, "registry.lock");
   let acquired = false;
   const deadline = Date.now() + 4000;
@@ -602,6 +603,31 @@ export function formatCompactUndo(res: UndoResponse): string {
   if (res.restored_files.length > 0) out.push(`RESTORED: ${res.restored_files.join(", ")}`);
   if (res.conflicts && res.conflicts.length > 0) {
     out.push(`CONFLICTS: ${res.conflicts.join(", ")}`);
+  }
+  return out.join("\n");
+}
+
+export function formatCompactVerify(res: VerifyResponse): string {
+  const out: string[] = [
+    `STATUS: ${res.status} | checked=${res.files_checked.length} file(s)`,
+  ];
+  if (res.error) out.push(`ERROR: ${res.error}`);
+  if (res.diagnostics.length > 0) {
+    out.push(`## DIAGNOSTICS (${res.diagnostics.length}${res.diagnostics_truncated ? "+" : ""})`);
+    for (const d of res.diagnostics) {
+      out.push(`${d.file}:${d.line}${d.symbol ? ` [${d.symbol}]` : ""} ${d.code}: ${d.message}`);
+    }
+  }
+  if (res.tests) {
+    const label = res.tests.unverified ? "UNVERIFIED" : res.tests.passed ? "PASS" : "FAIL";
+    out.push(`## TESTS (${label} | ${res.tests.test_scope}): ${res.tests.summary}`);
+    for (const f of res.tests.failures) out.push(f);
+  }
+  if (res.auto_expanded_callers.length > 0) {
+    out.push(
+      `## BROKEN CALLERS (${res.auto_expanded_callers.length}${res.remaining_broken_callers > 0 ? ` +${res.remaining_broken_callers} more` : ""})`
+    );
+    appendEditableItems(out, res.auto_expanded_callers);
   }
   return out.join("\n");
 }

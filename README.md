@@ -4,9 +4,14 @@
 
 Instead of dumping 1,000+ line files into an AI's context window, `layers` runs a fast background service (`layersd`) for your project. It sends the AI only the functions, types, callers, and tests it actually needs, lets it make targeted edits with automatic imports and type-checking, and handles multi-file renames cleanly.
 
-**Supported languages (16):**
-- **Full compiler-grade support** (types, references, incremental checks): TypeScript, Go, Python
-- **Fast syntax-tree support** (via Rust Tree-sitter): Rust, JavaScript, C, C++, Java, C#, Ruby, PHP, Swift, Kotlin, Zig, Lua, Bash
+**Supported languages:**
+- **Tier 1 (Primary focus):**
+  - **TypeScript** — full TS `LanguageService` (incremental types, references, compiler rename, V8 coverage)
+  - **Go** — native `go/ast` + `go/types` daemon (`layers-go`: incremental types, compiler rename, `go test -coverprofile`)
+  - **Rust** — fast Tree-sitter graph (`layers-any`) + `cargo check` diagnostics + `cargo test`
+- **Tier 2 (Beta / Best-Effort):**
+  - **Python** — fast AST/graph (`layers-py` / stdlib fallback) with syntax & call-arity checks and `sys.settrace` coverage *(no static typechecker yet)*
+  - **Tree-sitter languages** — JavaScript, C, C++, Java, C#, Ruby, PHP, Swift, Kotlin, Zig, Lua, Bash *(syntax & navigation; semantic rename disabled to prevent text-based corruption)*
 
 ---
 
@@ -26,14 +31,30 @@ Instead of dumping 1,000+ line files into an AI's context window, `layers` runs 
 
 ![Multi-Metric Breakdown on Flagship Large Codebases](benchmarks/chart-multimetric.png)
 
-Each benchmark compares standard file tools (**No MCP**) against **`layers`** side by side on `Gemini Hydrogen (Medium)`. Every run passed type-checking and tests (**100% pass rate**). Both wins and losses are shown below so you can see where `layers` actually helps and where regular tools are still better.
+Each benchmark compares standard file tools (**No MCP**) against **`layers`** side by side. Every run passed type-checking and tests (**100% pass rate**). Both wins and losses are shown below—note that earlier single-file runs incurred an output-token overhead (+7–34% `outputTokens`) when using `layers_apply`, which affects blended dollar cost (5:1 / 8:1 output-to-input pricing). See [benchmarks/GOALS.md](benchmarks/GOALS.md) and [benchmarks/metrics-oss-multifile.json](benchmarks/metrics-oss-multifile.json) for full uncached input, total input, output tokens, and blended dollar-cost tracking.
 
 Raw data is in [benchmarks/](benchmarks/). To regenerate the charts, run:
 ```bash
 uv run --with matplotlib --with numpy benchmarks/generate_chart.py
 ```
 
-### 1. Large Multi-File Projects (1,000–1,900 lines/file)
+### 1. Real-OSS Multi-File Tier-1 Benchmark (TypeScript, Go, Rust)
+
+End-to-end multi-file feature & refactor tasks on real open-source repos with **zero file paths in the prompts** (`benchmarks/tasks-oss-multifile.json`, `Gemini Neon (Medium)`, 100% real compiler + unit test pass rate), comparing **No MCP** vs **`layers` Wedge** (`layers_slice` + minimal `layers_expand` for cross-file discovery + native `edit_file` + `layers_verify`):
+
+| Repo & Task (Lang) | No-MCP (5:1 Cost · Turns · Time) | Before Optimizations (`expands`) | After Optimizations (`expands`) | Delta vs No-MCP |
+|---|---:|---:|---:|---|
+| **[`BurntSushi/ripgrep`](https://github.com/BurntSushi/ripgrep)** *(Rust, 4-file `grep-printer` stats refactor)* | `$0.4068` · 15t · 78s | `$0.5173` (+27.2%, `19`) | **`$0.3396`** · **11t** · 81s (`4`) | **`-16.5%` cost** (`-14.5%` vs fresh), **`-26.7%` turns**, **`-25.0%` uncached**, **`-31.3%` totalIn** |
+| **[`colinhacks/zod`](https://github.com/colinhacks/zod)** *(TS, 5,477L `types.ts` + error map + tests)* | `$0.2814` · 9t · 47s | `$0.2808` (-0.2%, `14`) | **`$0.2450`** (v3) / `$0.2484` (v4) · 9t (`3`) | **`-12.9%` / `-11.7%` cost**, **`-20.4%` uncached**, **`-22.6%` totalIn** |
+| **[`valyala/fasthttp`](https://github.com/valyala/fasthttp)** *(Go, 5,507L `header.go` + `http.go` + tests)* | `$0.4149` · 15t · 114s | `$0.4912` (+18.4%, `15`) | `$0.4270` · **14t** · **102s** (`4`–`10`) | **`-6.7%` turns**, **`-10.5%` faster**, **`-0.9%` output** *(vs +18.4% cost before)* |
+| **3-Repo Tier-1 Aggregate** | **`$1.1031`** · 39t · 239s | `$1.2893` (**`+16.9%`**, `48`) | **`$1.0150`** · **34t** · **238s** (`11`–`17`) | **`-8.0%` cost** (**25pp swing**), **`-14.0%` uncached**, **`-13.8%` totalIn**, **`-12.8%` turns** |
+
+**Key empirical findings:**
+- **Wedge workflow eliminates the output-token tax:** Using `layers_slice` + `layers_expand` for cross-file discovery and native `edit_file` + `layers_verify` for edits cut the `+13.6–34%` `outputTokens` overhead down to `+3–4%` (and `-0.9%` on `fasthttp`).
+- **Inline-sized slices + cross-file method resolution stop expand thrashing:** Compacting verbose `import`/`use` headers, keeping slices/outlines under the ~10KB inline MCP threshold, and indexing cross-file Rust methods (`method_by_short_name`) cut `layers_expand` calls from **48 → 11–17** across the 3 repos (`ripgrep`: 19 → 4).
+- **Strongest ROI is cross-file refactors:** On `ripgrep` (4 files across `grep-printer`), `layers` beat both original and fresh No-MCP baselines across cost (`-14.5%` to `-16.5%`), turns (`-21%` to `-27%`), uncached input (`-21%` to `-25%`), and total input (`-28%` to `-31%`).
+
+### 2. Large Multi-File Projects (1,000–1,900 lines/file)
 
 | Project | Tasks | Metric | Standard (No MCP) | `layers` | Change |
 |---|---|---|---:|---:|---:|
@@ -42,7 +63,7 @@ uv run --with matplotlib --with numpy benchmarks/generate_chart.py
 | **`go-erp`** *(8,089 lines Go, 1k–1.9k lines/file)* | 3 multi-file tasks | Turns | 19 | **17** | **-10.5%** |
 | | | Uncached / Total Input Tokens | 105,083 / 438,782 | **81,650 / 314,943** | **-22.3% / -28.2%** *(up to -40%)* |
 
-### 2. Large Open-Source Files (Read, Edit, and Test)
+### 3. Large Open-Source Files (Read, Edit, and Test)
 
 | Repo & Task | Mode | Turns | Tools | Uncached Input | Total Input | Time | Winner |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -50,7 +71,7 @@ uv run --with matplotlib --with numpy benchmarks/generate_chart.py
 | **[`colinhacks/zod`](https://github.com/colinhacks/zod)** *(5,477-line `src/types.ts` — `ZodString.noWhitespace`)* | No MCP vs `layers` MCP | 7 → 7 (0%) | 10 → 11 (+10%) | 35,679 → **30,151** (-15.5%) | 164,443 → **143,801** (-12.6%) | 34s → **29s** (-14.7%) | **`layers`** *(tokens & speed)* |
 | **[`tidwall/gjson`](https://github.com/tidwall/gjson)** *(3,846-line `gjson.go` — `@count` modifier)* | No MCP vs `layers` MCP | 9 → **8** (-11.1%) | 14 → 15 (+7%) | 36,451 → **33,899** (-7.0%) | 172,024 → **171,834** (-0.1%) | 54s → 55s (+2%) | **`layers`** *(slight edge)* |
 
-### 3. Where Standard Tools Won (Honest Losses)
+### 4. Where Standard Tools Won (Honest Losses)
 
 | Repo & Task | Why standard tools won | Standard (No MCP) | `layers` | Change |
 |---|---|---:|---:|---:|
@@ -58,7 +79,7 @@ uv run --with matplotlib --with numpy benchmarks/generate_chart.py
 | **`enterprise-erp` `purchaseOrderRef`** *(5 files, exact paths given in prompt, CLI)* | Every file was already named; parallel read/edit beat sequential CLI calls | 9 turns / 35.8k uncached / 30s | 11 turns / 42.3k uncached / 42s | +22% turns / +18% uncached |
 | **Unseen single-file CLI runs** *(`zod-number`, `fasthttp-IsSuccess`, before CLI fixes)* | CLI flag mismatches (`--ids` vs `--id`, `--help`) caused 2–5 extra retry turns *(since fixed in `src/cli.ts`)* | 7t / 29.6k & 6t / 25.8k | 13t / 48.3k & 8t / 38.4k | +49–63% uncached |
 
-### 4. All 16 Languages (Single-File Benchmark)
+### 5. All 16 Languages (Single-File Benchmark)
 
 ![16-Language End-to-End Benchmark: layers MCP vs. No MCP](benchmarks/chart-languages.png)
 
@@ -125,9 +146,10 @@ Want one MCP server to handle multiple projects? Pass `--allow-roots /path/a,/pa
 
 ## MCP Tools
 
-- **`layers_slice`** — Returns a compact, token-budgeted view of the code you need to edit: relevant functions (automatically folding very long functions and trimming large classes), surrounding scope, types, callers, related tests, and files that often change together.
-- **`layers_apply`** — Applies targeted edits to specific symbols (patch, replace, create, delete, or add imports), checks syntax, adds missing imports, runs incremental type-checking, and can optionally run related or full tests (`verify: "tests"` or `"tests_all"`).
-- **`layers_refactor`** — Safely renames a symbol across multiple files using the language's compiler/analyzer.
-- **`layers_expand`** — Lets the AI zoom in for more detail when needed: full function bodies, file or repo outlines, full type definitions, callers, shortest call path between functions, raw line ranges, or symbol-aware search (`grep`).
-- **`layers_index_tests`** — Maps which tests cover which functions (using V8 coverage for TypeScript, `go test -coverprofile` for Go, and `sys.settrace` for Python) so `layers` knows which tests to show and run.
-- **`layers_undo`** — Safely rolls back edits made by `layers` without overwriting changes made outside of it.
+- **`layers_slice`** — Returns a compact, token-budgeted view (default 4,000 tokens) of the code you need to edit: relevant functions, surrounding scope, types, callers, related tests, and files that often change together.
+- **`layers_expand`** — Targeted drill-down: full function bodies, file/symbol/repo outlines, full type definitions, paginated callers, shortest call path between functions, raw line ranges, or symbol-aware `grep`.
+- **`layers_verify`** — Fast post-edit verification after native `edit_file`: refreshes edited files in the hot daemon, runs incremental type-checking (`tsc` / `go/types` / `cargo check`), auto-expands up to 5 broken external callers, and optionally runs targeted or full tests.
+- **`layers_apply`** — Optional batched AST-addressed edit engine (patch, replace, create, delete, or add imports) with syntax check, auto-imports, typecheck, and broken-caller expansion.
+- **`layers_refactor`** — Compiler-backed multi-file symbol rename on CPU (TypeScript, Go, Python; disabled for Tree-sitter-only languages).
+- **`layers_index_tests`** — Maps which tests cover which functions (V8 coverage for TS, `go test -coverprofile` for Go, `sys.settrace` for Python).
+- **`layers_undo`** — Safely rolls back edits made by `layers_apply` or `layers_refactor` without overwriting external changes.

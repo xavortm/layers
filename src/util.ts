@@ -22,6 +22,87 @@ export const WORKSPACE_IGNORED_DIRS = new Set([
   ".gradle",
 ]);
 
+interface GitIgnoreRule {
+  negated: boolean;
+  dirOnly: boolean;
+  anchored: boolean;
+  regex: RegExp;
+}
+
+/**
+ * Lightweight `.gitignore` matcher for workspace directory/file traversal.
+ * Always ignores `WORKSPACE_IGNORED_DIRS` and parses root `.gitignore` patterns
+ * (including `!` negation, trailing `/` dir-only rules, and `*`/`**` globs).
+ */
+export function createWorkspaceIgnoreMatcher(
+  rootDir: string
+): (relPosixPath: string, isDir: boolean) => boolean {
+  const rules: GitIgnoreRule[] = [];
+  const giPath = path.join(rootDir, ".gitignore");
+  if (fs.existsSync(giPath)) {
+    try {
+      const lines = fs.readFileSync(giPath, "utf8").split(/\r?\n/);
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#")) continue;
+        let pat = line;
+        let negated = false;
+        if (pat.startsWith("!")) {
+          negated = true;
+          pat = pat.slice(1);
+        }
+        let dirOnly = false;
+        if (pat.endsWith("/")) {
+          dirOnly = true;
+          pat = pat.slice(0, -1);
+        }
+        let anchored = false;
+        if (pat.startsWith("/")) {
+          anchored = true;
+          pat = pat.slice(1);
+        } else if (pat.includes("/")) {
+          anchored = true;
+        }
+        if (!pat) continue;
+        const regex = globToRegExp(anchored ? pat : `**/${pat}`);
+        rules.push({ negated, dirOnly, anchored, regex });
+      }
+    } catch {
+      // Ignore unreadable .gitignore
+    }
+  }
+
+  return (relPosixPath: string, isDir: boolean): boolean => {
+    const clean = relPosixPath.replace(/^\/+|\/+$/g, "");
+    if (!clean) return false;
+    const parts = clean.split("/");
+    for (const seg of parts) {
+      if (WORKSPACE_IGNORED_DIRS.has(seg)) return true;
+    }
+    let ignored = false;
+    for (const r of rules) {
+      if (r.dirOnly && !isDir) {
+        // Also ignore files inside ignored directories
+        let prefix = "";
+        let matchedAncestor = false;
+        for (let i = 0; i < parts.length - 1; i++) {
+          prefix = i === 0 ? parts[i] : `${prefix}/${parts[i]}`;
+          if (r.regex.test(prefix)) {
+            matchedAncestor = true;
+            break;
+          }
+        }
+        if (matchedAncestor) ignored = !r.negated;
+        continue;
+      }
+      if (r.regex.test(clean) || (!r.anchored && r.regex.test(parts[parts.length - 1]))) {
+        ignored = !r.negated;
+      }
+    }
+    return ignored;
+  };
+}
+
 export function shortSha(text: string): string {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex").slice(0, 8);
 }
