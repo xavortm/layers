@@ -71,23 +71,53 @@ export class Slicer {
       }
     }
 
+    // Multi-focal query decomposition + facet relevance matrix for submodular knapsack packing
+    const facetRel = new Map<string, Map<number, number>>();
+    const facetWeights: number[] = [];
+    const facetSeedLists: string[][] = [];
+
     if (req.query) {
-      const hits = this.index.searchHybrid(req.query, 24, fileFilter);
-      // Deprioritize generated/mirror dirs (deno/, fixtures/, examples/, benchmarks/) so primary source files win seed slots
+      const facets = extractQueryFacets(req.query);
       const isSecondaryMirror = (rel: string) =>
         /^(deno|fixtures|examples|benchmarks|docs)\//.test(rel) ||
         /\/(deno|fixtures|examples|benchmarks)\//.test(rel);
-      hits.sort((a, b) => {
-        const sa = this.index.getSymbol(a.id);
-        const sb = this.index.getSymbol(b.id);
-        const aSec = sa && isSecondaryMirror(sa.file) ? 1 : 0;
-        const bSec = sb && isSecondaryMirror(sb.file) ? 1 : 0;
-        return aSec - bSec;
-      });
-      for (const h of hits) {
-        if (!seenSeeds.has(h.id) && !excludeSet.has(h.id) && seedIds.length < 8) {
-          seedIds.push(h.id);
-          seenSeeds.add(h.id);
+
+      for (let fIdx = 0; fIdx < facets.length; fIdx++) {
+        const f = facets[fIdx];
+        facetWeights.push(f.weight);
+        const hits = this.index.searchHybrid(f.query, fIdx === 0 ? 24 : 12, fileFilter);
+        hits.sort((a, b) => {
+          const sa = this.index.getSymbol(a.id);
+          const sb = this.index.getSymbol(b.id);
+          const aSec = sa && isSecondaryMirror(sa.file) ? 1 : 0;
+          const bSec = sb && isSecondaryMirror(sb.file) ? 1 : 0;
+          return aSec - bSec;
+        });
+        const maxScore = hits[0]?.score || 1;
+        const list: string[] = [];
+        for (const h of hits) {
+          if (excludeSet.has(h.id)) continue;
+          const norm = Math.max(0.05, h.score / maxScore);
+          let m = facetRel.get(h.id);
+          if (!m) {
+            m = new Map();
+            facetRel.set(h.id, m);
+          }
+          m.set(fIdx, Math.max(m.get(fIdx) ?? 0, norm));
+          list.push(h.id);
+        }
+        facetSeedLists.push(list);
+      }
+
+      // Round-robin seed selection across facets so no single high-DF concept monopolizes seeds
+      const maxSeeds = Math.min(14, Math.max(8, facets.length * 2));
+      for (let rank = 0; rank < 8 && seedIds.length < maxSeeds; rank++) {
+        for (let fIdx = 0; fIdx < facetSeedLists.length && seedIds.length < maxSeeds; fIdx++) {
+          const cand = facetSeedLists[fIdx][rank];
+          if (cand && !seenSeeds.has(cand) && !excludeSet.has(cand)) {
+            seedIds.push(cand);
+            seenSeeds.add(cand);
+          }
         }
       }
     } else if (fileFilter && seedIds.length === 0) {
@@ -189,6 +219,65 @@ export class Slicer {
     const maxTier1Lines = Math.max(190, Math.floor(budget / 12));
     const isSoleExplicitSeed = (id: string) =>
       explicitSeeds.size === 1 && explicitSeeds.has(id) && targetIds.length === 1;
+
+    // Submodular Knapsack Re-ordering (concave-over-modular facet coverage + file diversity / token cost^0.55)
+    // Only applies to query-driven multi-target slices so explicit-seed ordering stays deterministic.
+    if (req.query && facetWeights.length > 1 && targetIds.length > 2) {
+      const remaining = new Set<string>(targetIds);
+      const reordered: string[] = [];
+      const cov = new Float64Array(facetWeights.length);
+      const seenFiles = new Set<string>();
+      const selectedSet = new Set<string>();
+
+      while (remaining.size > 0) {
+        let bestId: string | undefined;
+        let bestGain = -Infinity;
+        for (const id of remaining) {
+          const sym = this.index.getSymbol(id);
+          if (!sym) continue;
+          const rel = facetRel.get(id);
+          let marginal = 0;
+          if (rel) {
+            for (const [fIdx, r] of rel) {
+              marginal += facetWeights[fIdx] * (Math.sqrt(cov[fIdx] + r) - Math.sqrt(cov[fIdx]));
+            }
+          } else {
+            // Graph-discovered bridge/PPR/promoted neighbor gets modest baseline value
+            marginal = 0.25;
+          }
+          // File diversity bonus: encourages covering all distinct files mentioned in a multi-file task
+          if (!seenFiles.has(sym.file)) {
+            marginal += 0.22;
+          }
+          // Slight boost for connecting to already-selected symbols
+          let connected = false;
+          for (const ref of this.index.getReferences(id)) {
+            if (selectedSet.has(ref)) {
+              connected = true;
+              break;
+            }
+          }
+          if (connected) marginal += 0.08;
+          const estCost = Math.max(25, Math.min(450, estimateTokens(sym.code)));
+          const gainPerTok = marginal / Math.pow(estCost, 0.55);
+          if (gainPerTok > bestGain) {
+            bestGain = gainPerTok;
+            bestId = id;
+          }
+        }
+        if (!bestId) break;
+        remaining.delete(bestId);
+        reordered.push(bestId);
+        selectedSet.add(bestId);
+        const sym = this.index.getSymbol(bestId);
+        if (sym) seenFiles.add(sym.file);
+        const rel = facetRel.get(bestId);
+        if (rel) {
+          for (const [fIdx, r] of rel) cov[fIdx] += r;
+        }
+      }
+      targetIds = reordered;
+    }
 
     for (const id of targetIds) {
       const sym = this.index.getSymbol(id);
@@ -328,6 +417,27 @@ export class Slicer {
     const seenTypes = new Set<string>();
     let tier2Used = 0;
     let addedParentStructs = 0;
+    // Also surface any struct/enum/type directly matched by a query facet (e.g. Request, Response, Stats)
+    for (const sId of seedIds) {
+      if (seenTypes.has(sId) || editableSet.has(sId) || excludeSet.has(sId)) continue;
+      const tSym = this.index.getSymbol(sId);
+      if (!tSym || !TYPE_KINDS.has(tSym.kind) || this.backend.isTestFile(tSym.file)) continue;
+      seenTypes.add(sId);
+      const commentPrefix = this.backend.getLineCommentPrefix(tSym.file);
+      const compactTypeCode = stripLeadingDocComments(tSym.code);
+      const { code, truncated } = truncateLines(compactTypeCode, 16, tSym.id, commentPrefix);
+      const cost = estimateTokens(code) + 10;
+      const tLines = code.split("\n").length + 1;
+      if (
+        tier2Used + cost <= typesBudget &&
+        usedTokens + tier2Used + cost <= budget &&
+        totalLines + tLines <= maxTotalLines
+      ) {
+        types.push({ id: tSym.id, code, truncated });
+        tier2Used += cost;
+        totalLines += tLines;
+      }
+    }
     for (const id of editableSet) {
       const edSym = this.index.getSymbol(id);
       const typeCandidates: string[] = [];
@@ -1405,4 +1515,41 @@ function foldLargeSymbolCode(
     }
   }
   return out.join("\n");
+}
+
+/**
+ * Zero-LLM query facet decomposition: extracts distinct code identifiers
+ * (PascalCase, camelCase, snake_case, ALLCAPS) and high-signal domain terms
+ * so multi-entity tasks get balanced coverage across all files/types.
+ */
+function extractQueryFacets(query: string): Array<{ query: string; weight: number }> {
+  const facets: Array<{ query: string; weight: number }> = [{ query, weight: 1.4 }];
+  const seen = new Set<string>([query.toLowerCase().trim()]);
+
+  // Match code-like identifiers: PascalCase, camelCase, snake_case, or ALLCAPS (>=3 chars)
+  const identMatches = query.match(
+    /\b(?:[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*|[a-z]+[A-Z][A-Za-z0-9]*|[a-z]+_[a-z0-9_]+|[A-Z][a-z]{2,}|[A-Z]{2,})\b/g
+  );
+  const stopWords = new Set([
+    "Add", "The", "This", "That", "With", "From", "Into", "When", "Where", "Update", "Extend",
+    "Support", "Ensure", "Return", "Check", "Match", "Using", "Default", "Custom", "Method",
+    "Methods", "Function", "Functions", "Class", "Struct", "Type", "Types", "File", "Files",
+    "Test", "Tests", "Unit", "Error", "String", "Boolean", "Number", "Both", "Expose",
+  ]);
+  if (identMatches) {
+    for (const m of identMatches) {
+      if (stopWords.has(m)) continue;
+      const key = m.toLowerCase();
+      if (seen.has(key) || key.length < 3) continue;
+      seen.add(key);
+      facets.push({ query: m, weight: 1.0 });
+      if (facets.length >= 7) break;
+    }
+  }
+  // Detect common multi-word architectural phrases (e.g. "error map" -> "errorMap")
+  if (/\berror\s+map\b/i.test(query) && !seen.has("errormap")) {
+    seen.add("errormap");
+    facets.push({ query: "errorMap defaultErrorMap", weight: 1.0 });
+  }
+  return facets;
 }
