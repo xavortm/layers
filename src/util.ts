@@ -132,23 +132,85 @@ export function reindentReplacement(
 }
 
 /**
- * Splits camelCase, PascalCase, snake_case, and path segments into lowercase search tokens.
+ * Fast single-pass splitter for camelCase, PascalCase, snake_case, and path segments
+ * into lowercase search tokens (zero regexes / intermediate allocations).
  */
 export function tokenizeForSearch(text: string): string[] {
-  const raw = text.match(/[A-Za-z0-9_]+/g) ?? [];
   const out: string[] = [];
-  for (const tok of raw) {
-    const parts = tok
-      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-      .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
-      .split(/[_\s]+/);
-    for (const p of parts) {
-      const lower = p.toLowerCase();
-      if (lower.length >= 2) out.push(lower);
+  const len = text.length;
+  let i = 0;
+
+  while (i < len) {
+    // Skip non-identifier chars
+    while (i < len) {
+      const c = text.charCodeAt(i);
+      if (
+        (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) ||
+        c === 95
+      ) {
+        break;
+      }
+      i++;
     }
-    const whole = tok.toLowerCase();
-    if (whole.length >= 2 && parts.length > 1) out.push(whole);
+    if (i >= len) break;
+
+    const tokStart = i;
+    while (i < len) {
+      const c = text.charCodeAt(i);
+      if (
+        (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) ||
+        c === 95
+      ) {
+        i++;
+      } else {
+        break;
+      }
+    }
+    const tokEnd = i;
+    let partsCount = 0;
+    let segStart = tokStart;
+
+    for (let j = tokStart; j <= tokEnd; j++) {
+      let split = false;
+      if (j === tokEnd) {
+        split = true;
+      } else {
+        const c = text.charCodeAt(j);
+        if (c === 95) {
+          split = true;
+        } else if (j > segStart && c >= 65 && c <= 90) {
+          const prev = text.charCodeAt(j - 1);
+          const prevLowerOrDigit =
+            (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57);
+          const nextLower =
+            j + 1 < tokEnd &&
+            text.charCodeAt(j + 1) >= 97 &&
+            text.charCodeAt(j + 1) <= 122;
+          if (prevLowerOrDigit || (prev >= 65 && prev <= 90 && nextLower)) {
+            split = true;
+          }
+        }
+      }
+
+      if (split) {
+        const segLen = j - segStart;
+        if (segLen >= 2) {
+          out.push(text.slice(segStart, j).toLowerCase());
+        }
+        if (segLen > 0) partsCount++;
+        segStart = j < tokEnd && text.charCodeAt(j) === 95 ? j + 1 : j;
+      }
+    }
+
+    if (partsCount > 1 && tokEnd - tokStart >= 2) {
+      out.push(text.slice(tokStart, tokEnd).toLowerCase());
+    }
   }
+
   return out;
 }
 

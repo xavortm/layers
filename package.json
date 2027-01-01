@@ -9,9 +9,12 @@
     "layers-mcp": "./dist/mcp-server.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && npm run build:go",
+    "build": "tsc -p tsconfig.json && npm run build:go && npm run build:py && npm run build:any",
     "build:go": "cd go/layers-go && go build -o ../../dist/layers-go .",
+    "build:py": "cd rust && cargo build --release -p layers-py && node -e \"const fs=require('fs'),ext=process.platform==='win32'?'.exe':'',dst='../dist/layers-py'+ext,tmp=dst+'.'+process.pid+'.tmp';fs.mkdirSync('../dist',{recursive:true});fs.copyFileSync('target/release/layers-py'+ext,tmp);fs.renameSync(tmp,dst)\"",
+    "build:any": "cd rust && cargo build --release -p layers-any && node -e \"const fs=require('fs'),ext=process.platform==='win32'?'.exe':'',dst='../dist/layers-any'+ext,tmp=dst+'.'+process.pid+'.tmp';fs.mkdirSync('../dist',{recursive:true});fs.copyFileSync('target/release/layers-any'+ext,tmp);fs.renameSync(tmp,dst)\"",
     "test": "node --test test/*.test.mjs",
+    "test:rust": "cd rust && cargo test --workspace",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

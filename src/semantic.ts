@@ -8,28 +8,44 @@ const MIN_COSINE_THRESHOLD = 0.08;
  * prefix stems + identifier tokens). Uses sparse posting lists instead of O(N)
  * full-corpus scans for fast, high-precision retrieval on large codebases.
  */
+interface CompiledPosting {
+  docIds: Int32Array;
+  tfs: Float32Array;
+  idf: number;
+}
+
 export class SubwordVectorIndex {
   private idToDoc = new Map<string, number>();
   private docToId: Array<string | undefined> = [];
-  private docFeatures = new Map<number, Map<string, number>>();
+  private docFeatureKeys: Array<string[] | undefined> = [];
   private postings = new Map<string, Map<number, number>>(); // feature -> (docId -> tf)
-  private docNorms = new Map<number, number>();
+  private compiledPostings = new Map<string, CompiledPosting>();
+  private docNorms = new Float64Array(0);
+  private dotsBuf = new Float64Array(0);
+  private touchedBuf = new Int32Array(0);
   private normsDirty = true;
-  private isTest = new Map<number, boolean>();
-  private isConstructor = new Map<number, boolean>();
+  private isTest: boolean[] = [];
+  private isConstructor: boolean[] = [];
   private activeCount = 0;
 
   rebuild(symbols: IndexedSymbol[]): void {
     this.idToDoc.clear();
     this.docToId = [];
-    this.docFeatures.clear();
+    this.docFeatureKeys = [];
     this.postings.clear();
-    this.docNorms.clear();
-    this.isTest.clear();
-    this.isConstructor.clear();
+    this.compiledPostings.clear();
+    this.docNorms = new Float64Array(0);
+    this.dotsBuf = new Float64Array(0);
+    this.touchedBuf = new Int32Array(0);
+    this.isTest = [];
+    this.isConstructor = [];
     this.activeCount = 0;
     this.normsDirty = true;
     this.upsertSymbols(symbols);
+  }
+
+  prewarm(): void {
+    this.ensureNorms();
   }
 
   removeSymbols(ids: string[]): void {
@@ -38,20 +54,21 @@ export class SubwordVectorIndex {
       if (docId === undefined) continue;
       this.idToDoc.delete(id);
       this.docToId[docId] = undefined;
-      const feats = this.docFeatures.get(docId);
-      if (feats) {
-        for (const feat of feats.keys()) {
+      const keys = this.docFeatureKeys[docId];
+      if (keys) {
+        for (let i = 0; i < keys.length; i++) {
+          const feat = keys[i];
           const p = this.postings.get(feat);
           if (p) {
             p.delete(docId);
             if (p.size === 0) this.postings.delete(feat);
           }
         }
-        this.docFeatures.delete(docId);
+        this.docFeatureKeys[docId] = undefined;
       }
-      this.docNorms.delete(docId);
-      this.isTest.delete(docId);
-      this.isConstructor.delete(docId);
+      if (docId < this.docNorms.length) this.docNorms[docId] = 0;
+      this.isTest[docId] = false;
+      this.isConstructor[docId] = false;
       this.activeCount = Math.max(0, this.activeCount - 1);
       this.normsDirty = true;
     }
@@ -63,6 +80,7 @@ export class SubwordVectorIndex {
     const existing = symbols.filter((s) => this.idToDoc.has(s.id)).map((s) => s.id);
     if (existing.length > 0) this.removeSymbols(existing);
 
+    const vec = new Map<string, number>();
     for (const sym of symbols) {
       const docId = this.docToId.length;
       this.docToId.push(sym.id);
@@ -70,13 +88,15 @@ export class SubwordVectorIndex {
       this.activeCount++;
 
       // Weight symbol name + signature higher than body for subword matching
-      const vec = buildFieldedSubwordVector(
-        sym.name,
-        `${sym.file} ${sym.signature}`,
-        sym.code.slice(0, 1200)
-      );
-      this.docFeatures.set(docId, vec);
-      for (const [feat, tf] of vec) {
+      vec.clear();
+      addSubwordFeatures(vec, sym.name, 2.5);
+      addSubwordFeatures(vec, `${sym.file} ${sym.signature}`, 1.4);
+      addSubwordFeatures(vec, sym.code.slice(0, 1200), 1.0);
+
+      const keys: string[] = [];
+      for (const [feat, rawTf] of vec) {
+        const tf = 1 + Math.log(rawTf);
+        keys.push(feat);
         let p = this.postings.get(feat);
         if (!p) {
           p = new Map();
@@ -84,9 +104,9 @@ export class SubwordVectorIndex {
         }
         p.set(docId, tf);
       }
-      this.isTest.set(docId, sym.kind === "test");
-      this.isConstructor.set(
-        docId,
+      this.docFeatureKeys.push(keys);
+      this.isTest.push(sym.kind === "test");
+      this.isConstructor.push(
         sym.name.endsWith(".constructor") || sym.name.endsWith(".__init__")
       );
     }
@@ -96,19 +116,37 @@ export class SubwordVectorIndex {
   private ensureNorms(): void {
     if (!this.normsDirty) return;
     this.normsDirty = false;
-    this.docNorms.clear();
+    const totalSlots = this.docToId.length;
+    const norms = new Float64Array(totalSlots);
+    if (this.dotsBuf.length < totalSlots) {
+      this.dotsBuf = new Float64Array(totalSlots);
+      this.touchedBuf = new Int32Array(totalSlots);
+    }
+    this.compiledPostings.clear();
     const N = Math.max(this.activeCount, 1);
 
-    for (const [docId, feats] of this.docFeatures) {
-      let sumSq = 0;
-      for (const [feat, tf] of feats) {
-        const df = this.postings.get(feat)?.size ?? 1;
-        const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
-        const w = tf * idf;
-        sumSq += w * w;
+    // Single pass over postings: compile flat typed arrays, compute IDF once per feature,
+    // and accumulate squared doc norms for ultra-fast cache-friendly search.
+    for (const [feat, posting] of this.postings) {
+      const df = posting.size;
+      if (df === 0) continue;
+      const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
+      const idfSq = idf * idf;
+      const docIds = new Int32Array(df);
+      const tfs = new Float32Array(df);
+      let idx = 0;
+      for (const [docId, tf] of posting) {
+        docIds[idx] = docId;
+        tfs[idx] = tf;
+        idx++;
+        norms[docId] += tf * tf * idfSq;
       }
-      this.docNorms.set(docId, Math.sqrt(sumSq));
+      this.compiledPostings.set(feat, { docIds, tfs, idf });
     }
+    for (let i = 0; i < totalSlots; i++) {
+      if (norms[i] > 0) norms[i] = Math.sqrt(norms[i]);
+    }
+    this.docNorms = norms;
   }
 
   search(query: string, limit = 12): Array<{ id: string; score: number }> {
@@ -117,36 +155,50 @@ export class SubwordVectorIndex {
     if (qRaw.size === 0) return [];
     this.ensureNorms();
 
-    const N = Math.max(this.activeCount, 1);
-    const dots = new Map<number, number>();
+    const dots = this.dotsBuf;
+    const touched = this.touchedBuf;
+    let touchedCount = 0;
     let qNormSq = 0;
 
     for (const [feat, qtf] of qRaw) {
-      const posting = this.postings.get(feat);
-      if (!posting || posting.size === 0) continue;
-      const df = posting.size;
-      const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
+      const cp = this.compiledPostings.get(feat);
+      if (!cp) continue;
+      const idf = cp.idf;
       const qw = qtf * idf;
       qNormSq += qw * qw;
       const qwIdf = qw * idf;
-      for (const [docId, dtf] of posting) {
-        dots.set(docId, (dots.get(docId) ?? 0) + qwIdf * dtf);
+      const docIds = cp.docIds;
+      const tfs = cp.tfs;
+      const len = docIds.length;
+      for (let i = 0; i < len; i++) {
+        const docId = docIds[i];
+        const prev = dots[docId];
+        if (prev === 0) {
+          touched[touchedCount++] = docId;
+        }
+        dots[docId] = prev + qwIdf * tfs[i];
       }
     }
 
     const qNorm = Math.sqrt(qNormSq);
-    if (qNorm === 0) return [];
+    if (qNorm === 0) {
+      for (let i = 0; i < touchedCount; i++) dots[touched[i]] = 0;
+      return [];
+    }
     const wantsConstructor = /\bconstructor\b/i.test(query);
 
     const out: Array<{ id: string; score: number }> = [];
-    for (const [docId, dot] of dots) {
+    for (let i = 0; i < touchedCount; i++) {
+      const docId = touched[i];
+      const dot = dots[docId];
+      dots[docId] = 0; // reset in-place for next query
       if (dot <= 0) continue;
-      const dNorm = this.docNorms.get(docId) ?? 0;
-      if (dNorm === 0) continue;
+      const dNorm = this.docNorms[docId];
+      if (!dNorm) continue;
       let score = dot / (qNorm * dNorm);
       if (score < MIN_COSINE_THRESHOLD) continue;
-      if (this.isTest.get(docId)) score *= 0.65;
-      if (!wantsConstructor && this.isConstructor.get(docId)) score *= 0.55;
+      if (this.isTest[docId]) score *= 0.65;
+      if (!wantsConstructor && this.isConstructor[docId]) score *= 0.55;
       const symId = this.docToId[docId];
       if (symId) out.push({ id: symId, score });
     }
@@ -196,22 +248,6 @@ function addSubwordFeatures(vec: Map<string, number>, text: string, fieldWeight:
       }
     }
   }
-}
-
-function buildFieldedSubwordVector(
-  name: string,
-  header: string,
-  body: string
-): Map<string, number> {
-  const vec = new Map<string, number>();
-  addSubwordFeatures(vec, name, 2.5);
-  addSubwordFeatures(vec, header, 1.4);
-  addSubwordFeatures(vec, body, 1.0);
-  // Sublinear TF damping: 1 + ln(tf) keeps long bodies from overwhelming names
-  for (const [k, v] of vec) {
-    vec.set(k, 1 + Math.log(v));
-  }
-  return vec;
 }
 
 function buildCharTrigramVector(text: string, weight: number): Map<string, number> {

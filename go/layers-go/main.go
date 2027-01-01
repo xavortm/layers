@@ -17,8 +17,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -135,6 +137,7 @@ type ModuleRoot struct {
 type Workspace struct {
 	RootDir        string
 	Modules        []ModuleRoot          // sorted longest RelDir first for prefix matching
+	SharedFset     *token.FileSet        // shared across parsed ASTs so go/types reuses ASTs without re-parsing
 	Files          map[string]*FileEntry // relPath -> FileEntry
 	Packages       map[string]*PkgState  // relDir -> PkgState
 	ImportToRelDir map[string]string     // importPath -> relDir
@@ -142,6 +145,8 @@ type Workspace struct {
 	ExportFiles    map[string]string     // external importPath -> .a export file
 	ExportByBase   map[string][]string   // basePkgName -> []importPath (from ExportFiles)
 	ExportsLoaded  bool
+	exportWg       sync.WaitGroup
+	exportMu       sync.Mutex
 	ObjToSymID     map[types.Object]string
 	SymByID        map[string]*IndexedSymbol
 	DefaultImp     types.Importer
@@ -176,6 +181,7 @@ func newWorkspace(rootDir string) *Workspace {
 
 	ws := &Workspace{
 		RootDir:        absRoot,
+		SharedFset:     token.NewFileSet(),
 		Files:          make(map[string]*FileEntry),
 		Packages:       make(map[string]*PkgState),
 		ImportToRelDir: make(map[string]string),
@@ -187,6 +193,8 @@ func newWorkspace(rootDir string) *Workspace {
 		DefaultImp:     importer.Default(),
 	}
 	ws.loadModules()
+	// Overlap `go list -e -export -deps` with parallel file scanning & parsing
+	ws.startExportMapAsync()
 	ws.scanAllFiles()
 	return ws
 }
@@ -299,43 +307,50 @@ func (ws *Workspace) loadModules() {
 	})
 }
 
-func (ws *Workspace) ensureExportMap() {
+func (ws *Workspace) startExportMapAsync() {
+	ws.exportMu.Lock()
 	if ws.ExportsLoaded {
+		ws.exportMu.Unlock()
 		return
 	}
 	ws.ExportsLoaded = true
-	if len(ws.Modules) == 0 {
-		return
-	}
+	modules := append([]ModuleRoot(nil), ws.Modules...)
+	ws.exportWg.Add(1)
+	ws.exportMu.Unlock()
 
-	// Run `go list -e -export -deps -json ./...` per module root
-	for _, mod := range ws.Modules {
-		modDir := ws.RootDir
-		if mod.RelDir != "" {
-			modDir = filepath.Join(ws.RootDir, filepath.FromSlash(mod.RelDir))
+	go func() {
+		defer ws.exportWg.Done()
+		if len(modules) == 0 {
+			return
 		}
-		cmd := exec.Command("go", "list", "-e", "-export", "-deps", "-json", "./...")
-		cmd.Dir = modDir
-		out, err := cmd.Output()
-		if err != nil || len(out) == 0 {
-			continue
-		}
-		dec := json.NewDecoder(bytes.NewReader(out))
-		for {
-			var pkg struct {
-				ImportPath string `json:"ImportPath"`
-				Name       string `json:"Name"`
-				Export     string `json:"Export"`
+		expFiles := make(map[string]string)
+		expByBase := make(map[string][]string)
+
+		for _, mod := range modules {
+			modDir := ws.RootDir
+			if mod.RelDir != "" {
+				modDir = filepath.Join(ws.RootDir, filepath.FromSlash(mod.RelDir))
 			}
-			if err := dec.Decode(&pkg); err != nil {
-				break
+			cmd := exec.Command("go", "list", "-e", "-export", "-deps", "-json", "./...")
+			cmd.Dir = modDir
+			out, err := cmd.Output()
+			if err != nil || len(out) == 0 {
+				continue
 			}
-			if pkg.ImportPath != "" && pkg.Export != "" {
-				ws.ExportFiles[pkg.ImportPath] = pkg.Export
-				if pkg.Name != "" && pkg.Name != "main" && !strings.Contains(pkg.ImportPath, "/internal/") && !strings.HasPrefix(pkg.ImportPath, "internal/") {
-					// Record non-internal external/stdlib packages for auto-imports
-					if _, isLocal := ws.ImportToRelDir[pkg.ImportPath]; !isLocal {
-						existing := ws.ExportByBase[pkg.Name]
+			dec := json.NewDecoder(bytes.NewReader(out))
+			for {
+				var pkg struct {
+					ImportPath string `json:"ImportPath"`
+					Name       string `json:"Name"`
+					Export     string `json:"Export"`
+				}
+				if err := dec.Decode(&pkg); err != nil {
+					break
+				}
+				if pkg.ImportPath != "" && pkg.Export != "" {
+					expFiles[pkg.ImportPath] = pkg.Export
+					if pkg.Name != "" && pkg.Name != "main" && !strings.Contains(pkg.ImportPath, "/internal/") && !strings.HasPrefix(pkg.ImportPath, "internal/") {
+						existing := expByBase[pkg.Name]
 						dup := false
 						for _, p := range existing {
 							if p == pkg.ImportPath {
@@ -344,15 +359,38 @@ func (ws *Workspace) ensureExportMap() {
 							}
 						}
 						if !dup {
-							ws.ExportByBase[pkg.Name] = append(existing, pkg.ImportPath)
+							expByBase[pkg.Name] = append(existing, pkg.ImportPath)
 						}
 					}
 				}
 			}
 		}
-	}
-	for k := range ws.ExportByBase {
-		sort.Strings(ws.ExportByBase[k])
+		for k := range expByBase {
+			sort.Strings(expByBase[k])
+		}
+		ws.exportMu.Lock()
+		ws.ExportFiles = expFiles
+		ws.ExportByBase = expByBase
+		ws.exportMu.Unlock()
+	}()
+}
+
+func (ws *Workspace) ensureExportMap() {
+	ws.startExportMapAsync()
+	ws.exportWg.Wait()
+	// Filter out any local workspace packages from ExportByBase now that ImportToRelDir is populated
+	for base, paths := range ws.ExportByBase {
+		filtered := paths[:0]
+		for _, p := range paths {
+			if _, isLocal := ws.ImportToRelDir[p]; !isLocal {
+				filtered = append(filtered, p)
+			}
+		}
+		if len(filtered) == 0 {
+			delete(ws.ExportByBase, base)
+		} else {
+			ws.ExportByBase[base] = filtered
+		}
 	}
 }
 
@@ -394,10 +432,17 @@ func matchesHostBuildConstraints(absPath string) bool {
 }
 
 func (ws *Workspace) scanAllFiles() {
+	ws.SharedFset = token.NewFileSet()
 	ws.Files = make(map[string]*FileEntry)
 	ws.Packages = make(map[string]*PkgState)
 	ws.ImportToRelDir = make(map[string]string)
 	ws.PkgNameToPaths = make(map[string][]string)
+
+	type candidate struct {
+		relPosix string
+		absPath  string
+	}
+	var candidates []candidate
 
 	_ = filepath.WalkDir(ws.RootDir, func(full string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -418,21 +463,59 @@ func (ws *Workspace) scanAllFiles() {
 		if !strings.HasSuffix(d.Name(), ".go") {
 			return nil
 		}
-		if !matchesHostBuildConstraints(full) {
-			return nil
-		}
 		rel, err := filepath.Rel(ws.RootDir, full)
 		if err != nil {
 			return nil
 		}
-		relPosix := filepath.ToSlash(rel)
-		content, err := os.ReadFile(full)
-		if err != nil {
-			return nil
-		}
-		ws.upsertFileEntry(relPosix, full, string(content))
+		candidates = append(candidates, candidate{
+			relPosix: filepath.ToSlash(rel),
+			absPath:  full,
+		})
 		return nil
 	})
+
+	if len(candidates) > 0 {
+		results := make([]*FileEntry, len(candidates))
+		workers := runtime.NumCPU()
+		if workers > len(candidates) {
+			workers = len(candidates)
+		}
+		if workers < 1 {
+			workers = 1
+		}
+		jobs := make(chan int, len(candidates))
+		for i := range candidates {
+			jobs <- i
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					c := candidates[idx]
+					if !matchesHostBuildConstraints(c.absPath) {
+						continue
+					}
+					content, err := os.ReadFile(c.absPath)
+					if err != nil {
+						continue
+					}
+					results[idx] = ws.buildFileEntry(c.relPosix, c.absPath, string(content))
+				}
+			}()
+		}
+		wg.Wait()
+
+		for _, fe := range results {
+			if fe != nil {
+				ws.Files[fe.RelPath] = fe
+			}
+		}
+	}
+
 	ws.rebuildPackageRegistry()
 }
 
@@ -455,8 +538,8 @@ func buildUTF16Prefix(s string) []int {
 	return prefix
 }
 
-func (ws *Workspace) upsertFileEntry(relPosix, absPath, content string) *FileEntry {
-	fset := token.NewFileSet()
+func (ws *Workspace) buildFileEntry(relPosix, absPath, content string) *FileEntry {
+	fset := ws.SharedFset
 	astFile, parseErr := parser.ParseFile(fset, absPath, content, parser.ParseComments)
 	relDir := filepath.ToSlash(filepath.Dir(relPosix))
 	if relDir == "." {
@@ -471,7 +554,7 @@ func (ws *Workspace) upsertFileEntry(relPosix, absPath, content string) *FileEnt
 	if !ascii {
 		prefix = buildUTF16Prefix(content)
 	}
-	fe := &FileEntry{
+	return &FileEntry{
 		RelPath:      relPosix,
 		AbsPath:      absPath,
 		PkgDir:       relDir,
@@ -486,6 +569,10 @@ func (ws *Workspace) upsertFileEntry(relPosix, absPath, content string) *FileEnt
 		SymbolByID:   make(map[string]*IndexedSymbol),
 		DeclByteKeys: make(map[string]string),
 	}
+}
+
+func (ws *Workspace) upsertFileEntry(relPosix, absPath, content string) *FileEntry {
+	fe := ws.buildFileEntry(relPosix, absPath, content)
 	ws.Files[relPosix] = fe
 	return fe
 }
@@ -694,10 +781,14 @@ func (ws *Workspace) handleRPC(req RPCRequest) RPCResponse {
 		return RPCResponse{ID: req.ID, Result: map[string]bool{"ok": true}}
 
 	case "reload_config":
+		ws.exportWg.Wait()
+		ws.exportMu.Lock()
 		ws.ExportsLoaded = false
 		ws.ExportFiles = make(map[string]string)
 		ws.ExportByBase = make(map[string][]string)
+		ws.exportMu.Unlock()
 		ws.loadModules()
+		ws.startExportMapAsync()
 		ws.scanAllFiles()
 		return RPCResponse{ID: req.ID, Result: map[string]bool{"ok": true}}
 
@@ -735,6 +826,22 @@ func (ws *Workspace) handleRPC(req RPCRequest) RPCResponse {
 		}
 		scope := ws.extractEnclosingScope(p.SymbolID, p.OmitLocalSymbolIDs)
 		return RPCResponse{ID: req.ID, Result: map[string]string{"scope": scope}}
+
+	case "enclosing_scopes":
+		var p struct {
+			SymbolIDs          []string `json:"symbolIds"`
+			OmitLocalSymbolIDs []string `json:"omitLocalSymbolIds"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return RPCResponse{ID: req.ID, Error: err.Error()}
+		}
+		scopes := make(map[string]string, len(p.SymbolIDs))
+		for _, id := range p.SymbolIDs {
+			if sc := ws.extractEnclosingScope(id, p.OmitLocalSymbolIDs); sc != "" {
+				scopes[id] = sc
+			}
+		}
+		return RPCResponse{ID: req.ID, Result: map[string]interface{}{"scopes": scopes}}
 
 	case "find_implementations":
 		var p struct {

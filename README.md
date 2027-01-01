@@ -1,6 +1,6 @@
 # layers
 
-A local **MCP server + hot language daemon (`layersd`)** for **TypeScript and Go** codebases.
+A local **MCP server + hot polyglot language daemon (`layersd`)** supporting **16 languages**: dedicated compiler-grade backends for **TypeScript, Go, and Python**, plus a native Rust Tree-sitter engine for **Rust, JavaScript, C, C++, Java, C#, Ruby, PHP, Swift, Kotlin, Zig, Lua, and Bash**.
 
 Instead of feeding LLMs entire 1,000+ line files, `layers` keeps a resident AST + type-checker daemon per workspace (polyglot-ready) and serves token-budgeted symbol slices (with BM25F + exact/paired identifier search + hub-discounted Personalized PageRank + intra-symbol folding), AST outlines/skeletons, within-symbol targeted patches, auto-imports, incremental typechecks, targeted test runs, and CPU-side multi-file renames.
 
@@ -12,7 +12,7 @@ Instead of feeding LLMs entire 1,000+ line files, `layers` keeps a resident AST 
 |---|---|
 | **Large files (500–5,500+ LOC)** where you need to understand & edit symbols without reading huge files | **Small files (<400 LOC)** — reading 2–4 small files in parallel is faster and cheaper |
 | **Multi-file refactors & dependency chasing** (callers, types, implementations, tests across many files) | **Exact file + line already known** for a quick 1–2 file edit via `grep` + ranged `read_file` |
-| **Native MCP mode** (parallel tool calls, zero shell quoting overhead) | **Unsupported languages** (currently TypeScript & Go only) |
+| **Native MCP mode** (parallel tool calls, zero shell quoting overhead) | **Unsupported languages** (16 languages currently supported) |
 
 ---
 
@@ -53,7 +53,7 @@ All runs are isolated side-by-side comparisons on `Gemini Hydrogen (Medium)` wit
 
 ## Setup
 
-Requires **Node.js 22+** (and **Go 1.22+** for Go repos — zero external Go dependencies).
+Requires **Node.js 22+** (and **Go 1.22+** for Go repos; **Rust** for the native `layers-py` binary with automatic zero-dep **Python 3.9+** fallback, plus Python for running tests/coverage).
 
 ```bash
 git clone https://github.com/xavortm/layers.git
@@ -88,5 +88,5 @@ Use `--allow-roots /path/a,/path/b` to allow a single MCP server to serve multip
 - **`layers_apply`** — Batched AST-addressed edits (`patch` with single-hunk shorthand or multi-hunk `edits`, `replace`, `create`, `delete`, `import`) with syntax validation, auto-imports, incremental typecheck, and optional `verify: "tests" | "tests_all"`.
 - **`layers_refactor`** — Compiler-grade multi-file symbol rename on CPU.
 - **`layers_expand`** — Escape hatch for symbol bodies (scope-deduplicated), AST `outline` (file, container, or workspace RepoMap), full types, callers, shortest call path, raw line ranges, or symbol-annotated workspace `grep`.
-- **`layers_index_tests`** — Builds a dynamic `symbol -> test` map via V8 coverage (TS) or `go test -coverprofile` (Go).
+- **`layers_index_tests`** — Builds a dynamic `symbol -> test` map via V8 coverage (TS), `go test -coverprofile` (Go), or `sys.settrace` (Python).
 - **`layers_undo`** — Restores pre-edit snapshots safely without clobbering external edits.

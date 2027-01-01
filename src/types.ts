@@ -37,6 +37,7 @@ export interface IndexedSymbol {
 export interface SliceRequest {
   query?: string;
   seeds?: string[];
+  file?: string;
   exclude_ids?: string[];
   budget?: number;
   include_callers?: boolean;

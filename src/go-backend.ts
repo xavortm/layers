@@ -87,6 +87,8 @@ export class GoBackend implements LanguageBackend {
   readonly rootDir: string;
   private rpc: StdioJsonRpcClient;
   private projectFilesSet?: Set<string>;
+  private scopeCache = new Map<string, string | undefined>();
+  private implCache = new Map<string, string[]>();
 
   constructor(rootDir: string) {
     this.rootDir = canonicalRoot(rootDir);
@@ -126,6 +128,8 @@ export class GoBackend implements LanguageBackend {
   async notifyFileChanged(absPath: string, newContent?: string): Promise<void> {
     const abs = path.resolve(absPath);
     this.projectFilesSet = undefined;
+    this.scopeCache.clear();
+    this.implCache.clear();
     await this.rpc.call("notify_file_changed", {
       absPath: abs,
       newContent: newContent ?? null,
@@ -134,6 +138,8 @@ export class GoBackend implements LanguageBackend {
 
   async reloadConfig(): Promise<void> {
     this.projectFilesSet = undefined;
+    this.scopeCache.clear();
+    this.implCache.clear();
     await this.rpc.call("reload_config");
   }
 
@@ -208,11 +214,25 @@ export class GoBackend implements LanguageBackend {
     _index: SymbolIndex,
     omitLocalSymbolIds?: Set<string>
   ): Promise<string | undefined> {
+    const sameFileOmit: string[] = [];
+    if (omitLocalSymbolIds && omitLocalSymbolIds.size > 0) {
+      const prefix = sym.file + "::";
+      for (const id of omitLocalSymbolIds) {
+        if (id.startsWith(prefix)) sameFileOmit.push(id);
+      }
+      sameFileOmit.sort();
+    }
+    const cacheKey = `${sym.id}\0${sameFileOmit.join(",")}`;
+    if (this.scopeCache.has(cacheKey)) {
+      return this.scopeCache.get(cacheKey);
+    }
     const res = await this.rpc.call<{ scope: string }>("enclosing_scope", {
       symbolId: sym.id,
-      omitLocalSymbolIds: omitLocalSymbolIds ? Array.from(omitLocalSymbolIds) : [],
+      omitLocalSymbolIds: sameFileOmit,
     });
-    return res.scope || undefined;
+    const val = res.scope || undefined;
+    this.scopeCache.set(cacheKey, val);
+    return val;
   }
 
   async findAdditionalCallers(
@@ -228,11 +248,16 @@ export class GoBackend implements LanguageBackend {
     limit: number
   ): Promise<string[]> {
     if (sym.kind !== "interface") return [];
+    const cacheKey = `${sym.id}\0${limit}`;
+    const cached = this.implCache.get(cacheKey);
+    if (cached) return cached;
     const res = await this.rpc.call<{ ids: string[] }>("find_implementations", {
       symbolId: sym.id,
       limit,
     });
-    return res.ids ?? [];
+    const ids = res.ids ?? [];
+    this.implCache.set(cacheKey, ids);
+    return ids;
   }
 
   async validateSyntax(absPath: string, content: string): Promise<SyntaxCheckResult> {

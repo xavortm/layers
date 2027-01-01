@@ -189,31 +189,56 @@ export class Editor {
               };
             }
             const firstIdx = sym.code.indexOf(pe.target);
-            if (firstIdx < 0) {
-              return {
-                response: {
-                  status: "aborted",
-                  error: `Patch target not found inside ${edit.id}: ${JSON.stringify(pe.target.slice(0, 80))}`,
-                  ...emptyBase,
-                },
-              };
+            if (firstIdx >= 0) {
+              const secondIdx = sym.code.indexOf(pe.target, firstIdx + pe.target.length);
+              if (secondIdx >= 0) {
+                return {
+                  response: {
+                    status: "aborted",
+                    error: `Patch target is ambiguous (matches multiple times) inside ${edit.id}: ${JSON.stringify(pe.target.slice(0, 80))}`,
+                    ...emptyBase,
+                  },
+                };
+              }
+              subSpans.push({
+                start: firstIdx,
+                end: firstIdx + pe.target.length,
+                replacement: pe.replacement,
+                target: pe.target,
+              });
+            } else {
+              // Whitespace/indentation-tolerant fallback (only when unique across sym.code)
+              const wsMatch = findUniqueWhitespaceNormalizedMatch(
+                sym.code,
+                pe.target,
+                pe.replacement
+              );
+              if (wsMatch.status === "ok") {
+                subSpans.push({
+                  start: wsMatch.start,
+                  end: wsMatch.end,
+                  replacement: wsMatch.replacement,
+                  target: pe.target,
+                });
+              } else if (wsMatch.status === "ambiguous") {
+                return {
+                  response: {
+                    status: "aborted",
+                    error: `Patch target is ambiguous (matches multiple times ignoring indentation) inside ${edit.id}: ${JSON.stringify(pe.target.slice(0, 80))}`,
+                    ...emptyBase,
+                  },
+                };
+              } else {
+                const hint = findClosestSnippetHint(sym.code, pe.target, sym.startLine);
+                return {
+                  response: {
+                    status: "aborted",
+                    error: `Patch target not found inside ${edit.id}: ${JSON.stringify(pe.target.slice(0, 80))}${hint ? `\nClosest lines in ${edit.id}:\n${hint}` : ""}`,
+                    ...emptyBase,
+                  },
+                };
+              }
             }
-            const secondIdx = sym.code.indexOf(pe.target, firstIdx + pe.target.length);
-            if (secondIdx >= 0) {
-              return {
-                response: {
-                  status: "aborted",
-                  error: `Patch target is ambiguous (matches multiple times) inside ${edit.id}: ${JSON.stringify(pe.target.slice(0, 80))}`,
-                  ...emptyBase,
-                },
-              };
-            }
-            subSpans.push({
-              start: firstIdx,
-              end: firstIdx + pe.target.length,
-              replacement: pe.replacement,
-              target: pe.target,
-            });
           }
           subSpans.sort((a, b) => b.start - a.start);
           for (let i = 0; i < subSpans.length - 1; i++) {
@@ -788,4 +813,111 @@ export class Editor {
       // Ignore corrupt snapshot file
     }
   }
+}
+
+/**
+ * Safe whitespace-normalized fallback for op="patch" when exact substring match fails
+ * due to indentation or trailing-space differences. Succeeds ONLY when there is a
+ * single unique line-trimmed match inside `code`, preserving the original indentation.
+ */
+function findUniqueWhitespaceNormalizedMatch(
+  code: string,
+  target: string,
+  replacement: string
+):
+  | { status: "ok"; start: number; end: number; replacement: string }
+  | { status: "ambiguous" }
+  | { status: "none" } {
+  const tLines = target.split("\n");
+  const tTrimmed = tLines.map((l) => l.trim());
+  if (tTrimmed.every((l) => l.length === 0)) return { status: "none" };
+
+  // Build line offsets in code
+  const cLines = code.split("\n");
+  if (tLines.length > cLines.length) return { status: "none" };
+  const lineStarts: number[] = new Array(cLines.length);
+  let off = 0;
+  for (let i = 0; i < cLines.length; i++) {
+    lineStarts[i] = off;
+    off += cLines[i].length + 1;
+  }
+
+  let matchIdx = -1;
+  const maxStart = cLines.length - tLines.length;
+  for (let i = 0; i <= maxStart; i++) {
+    let ok = true;
+    for (let k = 0; k < tLines.length; k++) {
+      if (cLines[i + k].trim() !== tTrimmed[k]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      if (matchIdx >= 0) return { status: "ambiguous" };
+      matchIdx = i;
+    }
+  }
+
+  if (matchIdx < 0) return { status: "none" };
+
+  const spanStart = lineStarts[matchIdx];
+  const lastIdx = matchIdx + tLines.length - 1;
+  const spanEnd = lineStarts[lastIdx] + cLines[lastIdx].length;
+
+  // Adjust replacement indentation by the indent delta of the first non-empty line
+  const firstNonEmptyOffset = tTrimmed.findIndex((l) => l.length > 0);
+  const codeIndent =
+    cLines[matchIdx + firstNonEmptyOffset].match(/^[ \t]*/)?.[0] ?? "";
+  const targetIndent =
+    tLines[firstNonEmptyOffset].match(/^[ \t]*/)?.[0] ?? "";
+
+  let adjusted = replacement;
+  if (codeIndent !== targetIndent) {
+    const rLines = replacement.split("\n");
+    adjusted = rLines
+      .map((line) => {
+        if (line.trim().length === 0) return line;
+        if (targetIndent.length > 0 && line.startsWith(targetIndent)) {
+          return codeIndent + line.slice(targetIndent.length);
+        }
+        return codeIndent + line.trimStart();
+      })
+      .join("\n");
+  }
+
+  return { status: "ok", start: spanStart, end: spanEnd, replacement: adjusted };
+}
+
+/**
+ * Returns the closest 5-line window inside `code` matching `target` tokens so the LLM
+ * can immediately fix a failed patch without spending an extra expand(body) turn.
+ */
+function findClosestSnippetHint(code: string, target: string, startLine: number): string {
+  const tokens = Array.from(
+    new Set((target.match(/[A-Za-z0-9_$]{2,}/g) ?? []).map((t) => t.toLowerCase()))
+  );
+  if (tokens.length === 0) return "";
+  const lines = code.split("\n");
+  let bestIdx = -1;
+  let bestScore = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const lower = lines[i].toLowerCase();
+    let score = 0;
+    for (const tok of tokens) {
+      if (lower.includes(tok)) score++;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+  if (bestIdx < 0 || bestScore === 0) return "";
+  const lo = Math.max(0, bestIdx - 2);
+  const hi = Math.min(lines.length - 1, bestIdx + 3);
+  const out: string[] = [];
+  for (let i = lo; i <= hi; i++) {
+    out.push(`  L${startLine + i}: ${lines[i]}`);
+  }
+  return out.join("\n");
 }

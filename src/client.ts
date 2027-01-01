@@ -16,6 +16,9 @@ import { canonicalRoot, deduplicateScopeBlocks } from "./util.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const inFlightEnsure = new Map<string, Promise<string>>();
+const verifiedDaemons = new Map<string, { socketPath: string; lastTouchedAt: number }>();
+const keepAliveAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 16 });
+const REGISTRY_TOUCH_INTERVAL_MS = 30_000;
 const parsedMaxDaemons = Number(process.env.LAYERS_MAX_DAEMONS ?? 3);
 const MAX_CONCURRENT_DAEMONS =
   Number.isFinite(parsedMaxDaemons) && parsedMaxDaemons >= 1 ? Math.floor(parsedMaxDaemons) : 3;
@@ -129,6 +132,7 @@ export function requestDaemon(
         socketPath,
         path: urlPath,
         method,
+        agent: keepAliveAgent,
         timeout: timeoutMs,
         headers: payload
           ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) }
@@ -181,6 +185,49 @@ export function ensureDaemon(rootDir: string): Promise<string> {
   return promise;
 }
 
+/**
+ * Fast-path RPC helper for long-lived clients (e.g. layers-mcp):
+ * Reuses a cached verified Unix socket + keep-alive connection with zero per-call
+ * /health or registry.lock overhead, transparently falling back to ensureDaemon()
+ * if the daemon restarted or exited.
+ */
+export async function requestDaemonWithAutoStart(
+  rootDir: string,
+  method: "GET" | "POST",
+  urlPath: string,
+  body?: unknown,
+  timeoutMs = 90_000
+): Promise<{ status: number; data: unknown }> {
+  const key = canonicalRoot(rootDir);
+  const cached = verifiedDaemons.get(key);
+  if (cached) {
+    const now = Date.now();
+    if (now - cached.lastTouchedAt >= REGISTRY_TOUCH_INTERVAL_MS) {
+      cached.lastTouchedAt = now;
+      const paths = getDaemonPaths(key);
+      void touchAndEnforceLruCap(paths.stateDir, cached.socketPath, key).catch(() => {});
+    }
+    try {
+      return await requestDaemon(cached.socketPath, method, urlPath, body, timeoutMs);
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (
+        code === "ENOENT" ||
+        code === "ECONNREFUSED" ||
+        code === "ECONNRESET" ||
+        code === "EPIPE"
+      ) {
+        verifiedDaemons.delete(key);
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const socketPath = await ensureDaemon(key);
+  return requestDaemon(socketPath, method, urlPath, body, timeoutMs);
+}
+
 async function ensureDaemonInner(rootDir: string): Promise<string> {
   const paths = getDaemonPaths(rootDir);
   if (fs.existsSync(paths.socketPath)) {
@@ -188,7 +235,8 @@ async function ensureDaemonInner(rootDir: string): Promise<string> {
       const health = await requestDaemon(paths.socketPath, "GET", "/health", undefined, 2000);
       const data = health.data as { ok?: boolean; protocolVersion?: number };
       if (data.ok && data.protocolVersion === PROTOCOL_VERSION) {
-        await touchAndEnforceLruCap(paths.stateDir, paths.socketPath, rootDir);
+        verifiedDaemons.set(rootDir, { socketPath: paths.socketPath, lastTouchedAt: Date.now() });
+        void touchAndEnforceLruCap(paths.stateDir, paths.socketPath, rootDir).catch(() => {});
         return paths.socketPath;
       }
       await requestDaemon(paths.socketPath, "POST", "/shutdown", undefined, 2000).catch(() => {});
@@ -210,6 +258,7 @@ async function ensureDaemonInner(rootDir: string): Promise<string> {
   child.unref();
 
   const deadline = Date.now() + 15_000;
+  let pollMs = 10;
   while (Date.now() < deadline) {
     if (spawnFailed) throw spawnFailed;
     if (fs.existsSync(paths.socketPath)) {
@@ -217,14 +266,16 @@ async function ensureDaemonInner(rootDir: string): Promise<string> {
         const health = await requestDaemon(paths.socketPath, "GET", "/health", undefined, 2000);
         const data = health.data as { ok?: boolean; protocolVersion?: number };
         if (data.ok && data.protocolVersion === PROTOCOL_VERSION) {
-          await touchAndEnforceLruCap(paths.stateDir, paths.socketPath, rootDir);
+          verifiedDaemons.set(rootDir, { socketPath: paths.socketPath, lastTouchedAt: Date.now() });
+          void touchAndEnforceLruCap(paths.stateDir, paths.socketPath, rootDir).catch(() => {});
           return paths.socketPath;
         }
       } catch {
         // still booting
       }
     }
-    await new Promise((r) => setTimeout(r, 80));
+    await new Promise((r) => setTimeout(r, pollMs));
+    if (pollMs < 25) pollMs = Math.min(25, pollMs + 5);
   }
   throw new Error(`Timed out waiting for layersd to start for ${rootDir}`);
 }

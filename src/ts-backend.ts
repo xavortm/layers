@@ -40,6 +40,10 @@ export class TsBackend implements LanguageBackend {
   private tsHost: HotTsHost;
   private declKeyToId = new Map<string, string>(); // "rel:start:end" -> symbolId
   private fileDeclKeys = new Map<string, string[]>(); // relFile -> declKeys
+  private scopeCache = new Map<string, string | undefined>(); // "symId\0omitKey" -> scope
+  private implCache = new Map<string, string[]>(); // "symId\0limit" -> implIds
+  private changeEpoch = 0;
+  private diagCache = new Map<string, { epoch: number; diags: ts.Diagnostic[] }>();
 
   constructor(rootDir: string) {
     this.tsHost = new HotTsHost(rootDir);
@@ -67,11 +71,28 @@ export class TsBackend implements LanguageBackend {
   }
 
   async notifyFileChanged(absPath: string, newContent?: string): Promise<void> {
+    this.changeEpoch++;
+    this.scopeCache.clear();
+    this.implCache.clear();
     this.tsHost.notifyFileChanged(absPath, newContent);
   }
 
   async reloadConfig(): Promise<void> {
+    this.changeEpoch++;
+    this.scopeCache.clear();
+    this.implCache.clear();
+    this.diagCache.clear();
     this.tsHost.reloadConfig();
+  }
+
+  private getSemanticDiagnosticsCached(abs: string): ts.Diagnostic[] {
+    const cached = this.diagCache.get(abs);
+    if (cached && cached.epoch === this.changeEpoch) {
+      return cached.diags;
+    }
+    const diags = this.tsHost.getLanguageService().getSemanticDiagnostics(abs);
+    this.diagCache.set(abs, { epoch: this.changeEpoch, diags });
+    return diags;
   }
 
   dispose(): void {
@@ -113,6 +134,8 @@ export class TsBackend implements LanguageBackend {
 
     const symbolsByFile = new Map<string, IndexedSymbol[]>();
     const allSymbols = new Map<string, IndexedSymbol>();
+    const knownShortNames = new Set<string>();
+    const sfRelCache = new Map<ts.SourceFile, string>();
     const sourceFiles: ts.SourceFile[] = [];
 
     for (const sf of program.getSourceFiles()) {
@@ -121,14 +144,19 @@ export class TsBackend implements LanguageBackend {
       if (!projectFiles.has(abs)) continue;
       sourceFiles.push(sf);
       const rel = toPosixRel(this.rootDir, sf.fileName);
+      sfRelCache.set(sf, rel);
       const syms = this.extractFileSymbols(sf);
       symbolsByFile.set(rel, syms);
-      for (const s of syms) allSymbols.set(s.id, s);
+      for (const s of syms) {
+        allSymbols.set(s.id, s);
+        const dot = s.name.lastIndexOf(".");
+        knownShortNames.add(dot >= 0 ? s.name.slice(dot + 1) : s.name);
+      }
     }
 
     const edges: ExtractedEdge[] = [];
     for (const sf of sourceFiles) {
-      this.extractFileEdges(sf, checker, symbolsByFile, allSymbols, edges);
+      this.extractFileEdges(sf, checker, symbolsByFile, allSymbols, knownShortNames, sfRelCache, edges);
     }
 
     return { symbolsByFile, edges };
@@ -164,8 +192,13 @@ export class TsBackend implements LanguageBackend {
     const program = this.tsHost.getProgram();
     const checker = program.getTypeChecker();
 
+    const relFileSet = new Set(relFiles);
     const symbolsByFile = new Map<string, IndexedSymbol[]>();
+    const knownShortNames = new Set<string>();
     for (const s of allSymbols.values()) {
+      const dot = s.name.lastIndexOf(".");
+      knownShortNames.add(dot >= 0 ? s.name.slice(dot + 1) : s.name);
+      if (!relFileSet.has(s.file)) continue;
       let arr = symbolsByFile.get(s.file);
       if (!arr) {
         arr = [];
@@ -174,12 +207,14 @@ export class TsBackend implements LanguageBackend {
       arr.push(s);
     }
 
+    const sfRelCache = new Map<ts.SourceFile, string>();
     const edges: ExtractedEdge[] = [];
     for (const rel of relFiles) {
       const abs = path.resolve(this.rootDir, rel);
       const sf = program.getSourceFile(abs);
       if (sf && !sf.isDeclarationFile) {
-        this.extractFileEdges(sf, checker, symbolsByFile, allSymbols, edges);
+        sfRelCache.set(sf, rel);
+        this.extractFileEdges(sf, checker, symbolsByFile, allSymbols, knownShortNames, sfRelCache, edges);
       }
     }
     return edges;
@@ -190,6 +225,23 @@ export class TsBackend implements LanguageBackend {
     index: SymbolIndex,
     omitLocalSymbolIds?: Set<string>
   ): Promise<string | undefined> {
+    let omitKey = "";
+    if (omitLocalSymbolIds && omitLocalSymbolIds.size > 0) {
+      const sameFileOmit: string[] = [];
+      const prefix = sym.file + "::";
+      for (const id of omitLocalSymbolIds) {
+        if (id.startsWith(prefix)) sameFileOmit.push(id);
+      }
+      if (sameFileOmit.length > 0) {
+        sameFileOmit.sort();
+        omitKey = sameFileOmit.join(",");
+      }
+    }
+    const cacheKey = `${sym.id}\0${omitKey}`;
+    if (this.scopeCache.has(cacheKey)) {
+      return this.scopeCache.get(cacheKey);
+    }
+
     const abs = toAbsPath(this.rootDir, sym.file);
     const sf = this.tsHost.getProgram().getSourceFile(abs);
     if (!sf) return undefined;
@@ -197,29 +249,7 @@ export class TsBackend implements LanguageBackend {
     const parts: string[] = [];
     const codeTokens = new Set(sym.code.match(/[A-Za-z_$][A-Za-z0-9_$]*/g) ?? []);
 
-    // 1. Imports (count actual lines, not just ImportDeclaration nodes)
-    const importStmts: string[] = [];
-    let totalImportLines = 0;
-    for (const stmt of sf.statements) {
-      if (ts.isImportDeclaration(stmt)) {
-        const txt = stmt.getText(sf);
-        importStmts.push(txt);
-        totalImportLines += txt.split("\n").length;
-      }
-    }
-    if (importStmts.length > 0) {
-      if (totalImportLines <= 15) {
-        parts.push(importStmts.join("\n"));
-      } else {
-        const filtered = importStmts.filter((stmtTxt) => {
-          const ids = stmtTxt.match(/[A-Za-z_$][A-Za-z0-9_$]*/g) ?? [];
-          return ids.some((id) => codeTokens.has(id));
-        });
-        if (filtered.length > 0) parts.push(filtered.join("\n"));
-      }
-    }
-
-    // 2. Module-local referenced consts (use actual semantic references, not naive text collisions)
+    // 1. Module-local referenced consts (use actual semantic references, not naive text collisions)
     const localConsts: string[] = [];
     let constLines = 0;
     const semanticRefs = new Set(index.getReferences(sym.id));
@@ -240,18 +270,21 @@ export class TsBackend implements LanguageBackend {
         : !isTypeOnlyDecl &&
           decls.some((d) => ts.isIdentifier(d.name) && codeTokens.has(d.name.text));
       if (!referenced) continue;
-      const txt = stmt.getText(sf);
+      let txt = stmt.getText(sf);
+      if (txt.length > 120) {
+        const firstLine = txt.split("\n")[0];
+        txt = (firstLine.length > 90 ? firstLine.slice(0, 90) : firstLine) + " /* ... */";
+      }
       const lineCount = txt.split("\n").length;
-      if (constLines + lineCount <= 20) {
+      if (constLines + lineCount <= 14 && localConsts.length < 10) {
         localConsts.push(txt);
         constLines += lineCount;
       }
     }
-    if (localConsts.length > 0) {
-      parts.push(localConsts.join("\n"));
-    }
 
-    // 3. Class fields & constructor header (for methods)
+    // 2. Class fields & constructor header (for methods) — compact header and filter
+    // large classes (>5 fields) to only fields referenced by the method.
+    let classStub: string | undefined;
     if (sym.kind === "method" && sym.parentId) {
       const clsSym = index.getSymbol(sym.parentId);
       if (clsSym) {
@@ -260,15 +293,28 @@ export class TsBackend implements LanguageBackend {
           const firstMemberStart =
             clsNode.members.length > 0 ? clsNode.members[0].getFullStart() : clsNode.getEnd() - 1;
           const openBrace = sf.text.lastIndexOf("{", firstMemberStart);
-          const header = (
+          const rawHeader = (
             openBrace > clsNode.getStart(sf)
               ? sf.text.slice(clsNode.getStart(sf), openBrace)
               : `class ${clsSym.name}`
           ).trim();
+          // Strip inline eslint comments & collapse multi-line generic headers to 1 line
+          const header = rawHeader
+            .replace(/\/\/[^\n]*/g, "")
+            .replace(/\s+/g, " ")
+            .trim();
           const isSelfCtor = sym.name.endsWith(".constructor");
+          const propDecls = clsNode.members.filter(ts.isPropertyDeclaration);
+          const filterProps = propDecls.length > 5;
           const fields: string[] = [];
           for (const m of clsNode.members) {
             if (ts.isPropertyDeclaration(m)) {
+              if (filterProps && m.name) {
+                const rawName = m.name.getText(sf).replace(/^#/, "");
+                if (!codeTokens.has(rawName) && !sym.code.includes(m.name.getText(sf))) {
+                  continue;
+                }
+              }
               if (
                 m.initializer &&
                 (ts.isArrowFunction(m.initializer) || ts.isFunctionExpression(m.initializer)) &&
@@ -283,14 +329,72 @@ export class TsBackend implements LanguageBackend {
               }
             } else if (ts.isConstructorDeclaration(m) && !isSelfCtor) {
               const cEnd = m.body ? m.body.getStart(sf) : m.getEnd();
-              fields.push("  " + sf.text.slice(m.getStart(sf), cEnd).trim() + " { ... }");
+              fields.push("  " + sf.text.slice(m.getStart(sf), cEnd).trim().replace(/\s+/g, " ") + " { ... }");
             }
           }
           if (fields.length > 0) {
-            parts.push(`${header} {\n${fields.slice(0, 15).join("\n")}\n}`);
+            classStub = `${header} {\n${fields.slice(0, 12).join("\n")}\n}`;
+          } else if (header.includes("extends ") || header.includes("implements ")) {
+            classStub = `${header} { ... }`;
           }
         }
       }
+    }
+
+    // 3. Imports: filter to imports referenced by sym.code, localConsts, or classStub,
+    // and compact huge multi-line named imports down to just the referenced specifiers.
+    const importTokens = new Set(codeTokens);
+    for (const lc of localConsts) {
+      for (const tok of lc.match(/[A-Za-z_$][A-Za-z0-9_$]*/g) ?? []) importTokens.add(tok);
+    }
+    if (classStub) {
+      for (const tok of classStub.match(/[A-Za-z_$][A-Za-z0-9_$]*/g) ?? []) importTokens.add(tok);
+    }
+
+    const filteredImports: string[] = [];
+    for (const stmt of sf.statements) {
+      if (!ts.isImportDeclaration(stmt)) continue;
+      const clause = stmt.importClause;
+      if (!clause) {
+        // Side-effect import (e.g. import "./polyfill")
+        filteredImports.push(stmt.getText(sf));
+        continue;
+      }
+      const defUsed = clause.name ? importTokens.has(clause.name.text) : false;
+      const nb = clause.namedBindings;
+      if (nb && ts.isNamespaceImport(nb)) {
+        if (defUsed || importTokens.has(nb.name.text)) {
+          filteredImports.push(stmt.getText(sf));
+        }
+        continue;
+      }
+      if (nb && ts.isNamedImports(nb)) {
+        const usedEls = nb.elements.filter((el) => importTokens.has(el.name.text));
+        if (!defUsed && usedEls.length === 0) continue;
+        if (usedEls.length === nb.elements.length || nb.elements.length <= 4) {
+          filteredImports.push(stmt.getText(sf));
+        } else {
+          const typeKw = clause.isTypeOnly ? "type " : "";
+          const defPart = defUsed && clause.name ? `${clause.name.text}, ` : "";
+          const namedPart = usedEls.length > 0 ? `{ ${usedEls.map((e) => e.getText(sf)).join(", ")} }` : "";
+          const spec = stmt.moduleSpecifier.getText(sf);
+          const body = defPart && namedPart ? `${defPart}${namedPart}` : defPart ? clause.name!.text : namedPart;
+          filteredImports.push(`import ${typeKw}${body} from ${spec};`);
+        }
+        continue;
+      }
+      if (defUsed) {
+        filteredImports.push(stmt.getText(sf));
+      }
+    }
+    if (filteredImports.length > 0) {
+      parts.push(filteredImports.join("\n"));
+    }
+    if (localConsts.length > 0) {
+      parts.push(localConsts.join("\n"));
+    }
+    if (classStub) {
+      parts.push(classStub);
     }
 
     // 4. Test enclosing describe / beforeEach / vi.mock / let setup
@@ -344,7 +448,9 @@ export class TsBackend implements LanguageBackend {
       }
     }
 
-    return parts.length > 0 ? parts.join("\n\n") : undefined;
+    const result = parts.length > 0 ? parts.join("\n\n") : undefined;
+    this.scopeCache.set(cacheKey, result);
+    return result;
   }
 
   async findAdditionalCallers(
@@ -383,6 +489,10 @@ export class TsBackend implements LanguageBackend {
     limit: number
   ): Promise<string[]> {
     if (sym.kind !== "interface") return [];
+    const cacheKey = `${sym.id}\0${limit}`;
+    const cached = this.implCache.get(cacheKey);
+    if (cached) return cached;
+
     const out: string[] = [];
     const seen = new Set<string>();
     try {
@@ -401,6 +511,7 @@ export class TsBackend implements LanguageBackend {
     } catch {
       // ignore
     }
+    this.implCache.set(cacheKey, out);
     return out;
   }
 
@@ -625,9 +736,9 @@ export class TsBackend implements LanguageBackend {
       if (!this.ownsFile(abs)) continue;
       const rel = toPosixRel(this.rootDir, abs);
       for (let iter = 0; iter < 10; iter++) {
-        const diags = ls
-          .getSemanticDiagnostics(abs)
-          .filter((d) => (d.code === 2304 || d.code === 2552) && d.start !== undefined);
+        const diags = this.getSemanticDiagnosticsCached(abs).filter(
+          (d) => (d.code === 2304 || d.code === 2552) && d.start !== undefined
+        );
         if (diags.length === 0) break;
 
         let appliedOne = false;
@@ -675,6 +786,7 @@ export class TsBackend implements LanguageBackend {
               text = mergeDuplicateNamedImports(text);
               mutatedMap.set(targetAbs, text);
               // Update in-memory snapshot for iterative fix resolution (Editor commits to disk)
+              this.changeEpoch++;
               this.tsHost.notifyFileChanged(targetAbs, text);
               changed = true;
             }
@@ -704,13 +816,12 @@ export class TsBackend implements LanguageBackend {
   }
 
   async collectDiagnostics(absFiles: string[], index: SymbolIndex): Promise<DiagnosticsResult> {
-    const ls = this.tsHost.getLanguageService();
     const program = this.tsHost.getProgram();
     const out: CompactDiagnostic[] = [];
 
     for (const abs of absFiles) {
       if (!this.tsHost.hasFile(abs)) continue;
-      const diags = ls.getSemanticDiagnostics(abs);
+      const diags = this.getSemanticDiagnosticsCached(abs);
       const rel = toPosixRel(this.rootDir, abs);
       const sf = program.getSourceFile(abs);
       for (const d of diags) {
@@ -1436,16 +1547,43 @@ export class TsBackend implements LanguageBackend {
     checker: ts.TypeChecker,
     symbolsByFile: Map<string, IndexedSymbol[]>,
     allSymbols: Map<string, IndexedSymbol>,
+    knownShortNames: Set<string>,
+    sfRelCache: Map<ts.SourceFile, string>,
     outEdges: ExtractedEdge[]
   ): void {
-    const rel = toPosixRel(this.rootDir, sf.fileName);
-    const fileSyms = symbolsByFile.get(rel) ?? [];
-    if (fileSyms.length === 0) return;
+    const rel = sfRelCache.get(sf) ?? toPosixRel(this.rootDir, sf.fileName);
+    sfRelCache.set(sf, rel);
+    const rawSyms = symbolsByFile.get(rel);
+    if (!rawSyms || rawSyms.length === 0) return;
+
+    // Sort by start offset and precompute prefix max-end for O(log S) exact nested lookup
+    const fileSyms =
+      rawSyms.length > 1 ? [...rawSyms].sort((a, b) => a.start - b.start) : rawSyms;
+    const maxEndPrefix = new Int32Array(fileSyms.length);
+    let runningMax = -1;
+    for (let i = 0; i < fileSyms.length; i++) {
+      if (fileSyms[i].end > runningMax) runningMax = fileSyms[i].end;
+      maxEndPrefix[i] = runningMax;
+    }
 
     const findEnclosing = (offset: number): IndexedSymbol | undefined => {
+      let lo = 0;
+      let hi = fileSyms.length - 1;
+      let idx = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        if (fileSyms[mid].start <= offset) {
+          idx = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
       let best: IndexedSymbol | undefined;
-      for (const s of fileSyms) {
-        if (offset >= s.start && offset <= s.end) {
+      for (let i = idx; i >= 0; i--) {
+        if (maxEndPrefix[i] < offset) break;
+        const s = fileSyms[i];
+        if (offset <= s.end) {
           if (!best || s.end - s.start < best.end - best.start) {
             best = s;
           }
@@ -1454,8 +1592,44 @@ export class TsBackend implements LanguageBackend {
       return best;
     };
 
+    // Collect local import binding names so aliased/default/namespace imports are never skipped
+    const fileImportedNames = new Set<string>();
+    for (const stmt of sf.statements) {
+      if (ts.isImportDeclaration(stmt) && stmt.importClause) {
+        if (stmt.importClause.name) fileImportedNames.add(stmt.importClause.name.text);
+        const nb = stmt.importClause.namedBindings;
+        if (nb) {
+          if (ts.isNamespaceImport(nb)) {
+            fileImportedNames.add(nb.name.text);
+          } else if (ts.isNamedImports(nb)) {
+            for (const el of nb.elements) {
+              fileImportedNames.add(el.name.text);
+            }
+          }
+        }
+      } else if (ts.isImportEqualsDeclaration(stmt)) {
+        fileImportedNames.add(stmt.name.text);
+      }
+    }
+
+    const getRelForSf = (dSf: ts.SourceFile): string => {
+      let cached = sfRelCache.get(dSf);
+      if (cached === undefined) {
+        cached = toPosixRel(this.rootDir, dSf.fileName);
+        sfRelCache.set(dSf, cached);
+      }
+      return cached;
+    };
+
+    const dedupEdges = new Map<string, ExtractedEdge>();
+
     const visit = (node: ts.Node) => {
       if (ts.isIdentifier(node)) {
+        const text = node.text;
+        // Fast pre-filter: skip local variables / stdlib identifiers that cannot match any workspace symbol
+        if (!knownShortNames.has(text) && !fileImportedNames.has(text)) {
+          return;
+        }
         const parent = node.parent;
         if (
           (ts.isFunctionDeclaration(parent) ||
@@ -1473,7 +1647,8 @@ export class TsBackend implements LanguageBackend {
           return;
         }
 
-        const enclosing = findEnclosing(node.getStart(sf));
+        const startPos = node.getStart(sf);
+        const enclosing = findEnclosing(startPos);
         if (!enclosing) return;
 
         let tsSym = checker.getSymbolAtLocation(node);
@@ -1491,7 +1666,8 @@ export class TsBackend implements LanguageBackend {
         for (const d of decls) {
           if (ts.isParameter(d)) continue;
           const dSf = d.getSourceFile();
-          const dRel = toPosixRel(this.rootDir, dSf.fileName);
+          if (dSf.isDeclarationFile) continue;
+          const dRel = getRelForSf(dSf);
           const key1 = `${dRel}:${d.getStart(dSf)}:${d.getEnd()}`;
           const parentIsCallable =
             d.parent &&
@@ -1514,16 +1690,23 @@ export class TsBackend implements LanguageBackend {
             targetSym.kind === "interface" ||
             targetSym.kind === "type" ||
             targetSym.kind === "enum";
-          const inTypeNode = isInsideTypeNode(node);
-          const lc = getLineAndColumn(sf, node.getStart(sf));
-
-          outEdges.push({
+          const isTypeRef = isTypeKind || isInsideTypeNode(node);
+          const edgeKey = `${enclosing.id}\0${targetId}`;
+          const existing = dedupEdges.get(edgeKey);
+          if (existing) {
+            if (isTypeRef) existing.isTypeRef = true;
+            continue;
+          }
+          const lc = getLineAndColumn(sf, startPos);
+          const edge: ExtractedEdge = {
             fromId: enclosing.id,
             toId: targetId,
             file: rel,
             line: lc.line,
-            isTypeRef: isTypeKind || inTypeNode,
-          });
+            isTypeRef,
+          };
+          dedupEdges.set(edgeKey, edge);
+          outEdges.push(edge);
         }
       }
 

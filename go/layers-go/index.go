@@ -3,7 +3,6 @@ package main
 import (
 	"go/ast"
 	"go/importer"
-	"go/parser"
 	"go/token"
 	"go/types"
 	"io"
@@ -586,13 +585,12 @@ func (ws *Workspace) typeCheckPackage(ps *PkgState, visiting map[string]bool) {
 		if len(entries) == 0 {
 			return nil, nil, nil, nil
 		}
-		sharedFset := token.NewFileSet()
+		sharedFset := ws.SharedFset
 		astFiles := make([]*ast.File, 0, len(entries))
 		entryByAbs := make(map[string]*FileEntry, len(entries))
 		for _, fe := range entries {
-			f, _ := parser.ParseFile(sharedFset, fe.AbsPath, fe.Content, 0)
-			if f != nil {
-				astFiles = append(astFiles, f)
+			if fe.AST != nil {
+				astFiles = append(astFiles, fe.AST)
 				entryByAbs[fe.AbsPath] = fe
 			}
 		}
@@ -770,13 +768,24 @@ func (ws *Workspace) collectEdgesForFiles(relFiles []string) []ExtractedEdge {
 }
 
 func findEnclosingSymInFile(fe *FileEntry, utf16Off int) *IndexedSymbol {
+	syms := fe.Symbols
+	n := len(syms)
+	if n == 0 {
+		return nil
+	}
+	// Binary search for the first symbol with Start > utf16Off (fe.Symbols is sorted by Start)
+	idx := sort.Search(n, func(i int) bool {
+		return syms[i].Start > utf16Off
+	})
 	var best *IndexedSymbol
-	for i := range fe.Symbols {
-		s := &fe.Symbols[i]
-		if utf16Off >= s.Start && utf16Off <= s.End {
+	for i := idx - 1; i >= 0; i-- {
+		s := &syms[i]
+		if utf16Off <= s.End {
 			if best == nil || (s.End-s.Start) < (best.End-best.Start) {
 				best = s
 			}
+		} else if best != nil {
+			break
 		}
 	}
 	return best
@@ -813,52 +822,35 @@ func (ws *Workspace) extractEnclosingScope(symID string, omitLocalIDs []string) 
 	var parts []string
 
 	pkgHeader := "package " + fe.PkgName
-	var importLines []string
-	totalImportLines := 0
-	for _, decl := range fe.AST.Decls {
-		gd, ok := decl.(*ast.GenDecl)
-		if !ok || gd.Tok != token.IMPORT {
-			continue
-		}
-		start := f.Offset(gd.Pos())
-		end := f.Offset(gd.End())
-		if start >= 0 && end <= len(fe.Content) {
-			txt := fe.Content[start:end]
-			importLines = append(importLines, txt)
-			totalImportLines += strings.Count(txt, "\n") + 1
-		}
-	}
 
-	if len(importLines) > 0 {
-		if totalImportLines <= 15 {
-			parts = append(parts, pkgHeader+"\n\n"+strings.Join(importLines, "\n"))
-		} else {
-			var usedSpecs []string
-			for _, imp := range fe.AST.Imports {
-				localName := ""
-				if imp.Name != nil {
-					localName = imp.Name.Name
-				} else {
-					p := strings.Trim(imp.Path.Value, `"`)
-					if slash := strings.LastIndexByte(p, '/'); slash >= 0 {
-						localName = p[slash+1:]
-					} else {
-						localName = p
-					}
-				}
-				if localName == "." || localName == "_" || codeTokens[localName] {
-					s := f.Offset(imp.Pos())
-					e := f.Offset(imp.End())
-					if s >= 0 && e <= len(fe.Content) {
-						usedSpecs = append(usedSpecs, "\t"+strings.TrimSpace(fe.Content[s:e]))
-					}
-				}
-			}
-			if len(usedSpecs) > 0 {
-				parts = append(parts, pkgHeader+"\n\nimport (\n"+strings.Join(usedSpecs, "\n")+"\n)")
+	if len(fe.AST.Imports) > 0 {
+		var usedSpecs []string
+		for _, imp := range fe.AST.Imports {
+			localName := ""
+			if imp.Name != nil {
+				localName = imp.Name.Name
 			} else {
-				parts = append(parts, pkgHeader)
+				p := strings.Trim(imp.Path.Value, `"`)
+				if slash := strings.LastIndexByte(p, '/'); slash >= 0 {
+					localName = p[slash+1:]
+				} else {
+					localName = p
+				}
 			}
+			if localName == "." || localName == "_" || codeTokens[localName] {
+				s := f.Offset(imp.Pos())
+				e := f.Offset(imp.End())
+				if s >= 0 && e <= len(fe.Content) {
+					usedSpecs = append(usedSpecs, "\t"+strings.TrimSpace(fe.Content[s:e]))
+				}
+			}
+		}
+		if len(usedSpecs) == 1 {
+			parts = append(parts, pkgHeader+"\n\nimport "+strings.TrimSpace(usedSpecs[0]))
+		} else if len(usedSpecs) > 1 {
+			parts = append(parts, pkgHeader+"\n\nimport (\n"+strings.Join(usedSpecs, "\n")+"\n)")
+		} else {
+			parts = append(parts, pkgHeader)
 		}
 	} else {
 		parts = append(parts, pkgHeader)
@@ -889,11 +881,24 @@ func (ws *Workspace) extractEnclosingScope(symID string, omitLocalIDs []string) 
 
 	if sym.Kind == "method" && sym.ParentID != "" {
 		if parentSym, ok := ws.SymByID[sym.ParentID]; ok {
+			// Strip leading doc comments from struct scope stub to save tokens
 			lines := strings.Split(parentSym.Code, "\n")
-			if len(lines) > 18 {
-				lines = append(lines[:17], "\t// ...", "}")
+			startIdx := 0
+			for startIdx < len(lines) {
+				tr := strings.TrimSpace(lines[startIdx])
+				if tr == "" || strings.HasPrefix(tr, "//") {
+					startIdx++
+				} else {
+					break
+				}
 			}
-			parts = append(parts, strings.Join(lines, "\n"))
+			lines = lines[startIdx:]
+			if len(lines) > 16 {
+				lines = append(lines[:15], "\t// ...", "}")
+			}
+			if len(lines) > 0 {
+				parts = append(parts, strings.Join(lines, "\n"))
+			}
 		}
 	}
 

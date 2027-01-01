@@ -1,5 +1,8 @@
 node_modules/
 dist/
+rust/target/
+rust/layers-py/target/
+rust/layers-any/target/
 .layers/
 benchmarks/repos/
 benchmarks/worktrees/
@@ -8,4 +11,6 @@ benchmarks/worktrees-go/
 benchmarks/worktrees-go-4k/
 benchmarks/oss/
 *.log
+*.pyc
+__pycache__/
 .DS_Store

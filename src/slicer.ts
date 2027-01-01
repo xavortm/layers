@@ -53,12 +53,38 @@ export class Slicer {
       }
     }
 
+    let fileFilter: ((relFile: string) => boolean) | undefined;
+    if (req.file && req.file.trim().length > 0) {
+      const f = req.file.trim().replace(/^\.\//, "");
+      if (f.includes("*") || f.includes("?")) {
+        const re = globToRegExp(f);
+        fileFilter = (rel) => re.test(rel);
+      } else {
+        const fLower = f.toLowerCase();
+        fileFilter = (rel) => {
+          const rLower = rel.toLowerCase();
+          return rLower === fLower || rLower.endsWith("/" + fLower);
+        };
+      }
+    }
+
     if (req.query) {
-      const hits = this.index.searchHybrid(req.query, 12);
+      const hits = this.index.searchHybrid(req.query, 12, fileFilter);
       for (const h of hits) {
         if (!seenSeeds.has(h.id) && !excludeSet.has(h.id) && seedIds.length < 6) {
           seedIds.push(h.id);
           seenSeeds.add(h.id);
+        }
+      }
+    } else if (fileFilter && seedIds.length === 0) {
+      const matching = this.index
+        .getAllSymbols()
+        .filter((s) => fileFilter!(s.file) && !excludeSet.has(s.id) && s.kind !== "test")
+        .sort((a, b) => this.index.getPageRank(b.id) - this.index.getPageRank(a.id));
+      for (const s of matching.slice(0, 6)) {
+        if (!seenSeeds.has(s.id)) {
+          seedIds.push(s.id);
+          seenSeeds.add(s.id);
         }
       }
     }
@@ -168,6 +194,20 @@ export class Slicer {
         continue;
       }
 
+      // Fast pre-check before extracting enclosing scope for non-foldable symbols that cannot fit
+      if (editable.length > 0 && lineCount <= 90) {
+        const minCost = estimateTokens(sym.code) + 20;
+        const minLines = lineCount + 2;
+        if (tier1Used + minCost > editableBudget || tier1Lines + minLines > maxTier1Lines) {
+          overflowContracts.push({
+            id: sym.id,
+            kind: sym.kind,
+            signature: `${sym.signature} /* L${sym.startLine}-${sym.endLine}, ~${minCost}tok; expand body */`,
+          });
+          continue;
+        }
+      }
+
       const item = await this.toEditableItem(sym, plannedTargetSet);
       let effectiveScope = "";
       if (item.enclosing_scope) {
@@ -232,7 +272,8 @@ export class Slicer {
           state = { blocks: new Set<string>(), imports: new Set<string>() };
           shownScopeStateByFile.set(item.file, state);
         }
-        deduplicateScopeBlocks(item.enclosing_scope, state.blocks, state.imports);
+        const novel = deduplicateScopeBlocks(item.enclosing_scope, state.blocks, state.imports);
+        item.enclosing_scope = novel.length > 0 ? novel : undefined;
       }
       editable.push(item);
       editableSet.add(id);
@@ -258,7 +299,8 @@ export class Slicer {
         if (!tSym || !TYPE_KINDS.has(tSym.kind)) continue;
         seenTypes.add(tId);
         const commentPrefix = this.backend.getLineCommentPrefix(tSym.file);
-        const { code, truncated } = truncateLines(tSym.code, 20, tSym.id, commentPrefix);
+        const compactTypeCode = stripLeadingDocComments(tSym.code);
+        const { code, truncated } = truncateLines(compactTypeCode, 20, tSym.id, commentPrefix);
         const cost = estimateTokens(code) + 10;
         const tLines = code.split("\n").length + 1;
         if (
@@ -307,7 +349,7 @@ export class Slicer {
     }
     usedTokens += tier3Used;
 
-    // Tier 4: Linked tests (up to 2 most-specific)
+    // Tier 4: Linked tests (up to 2 most-specific, ranked & pre-filtered before scope extraction)
     const testsBudget = Math.max(
       Math.floor(budget * 0.08),
       Math.floor(Math.max(0, budget - usedTokens) * 0.5)
@@ -315,29 +357,73 @@ export class Slicer {
     const tests: EditableSliceItem[] = [];
     const seenTests = new Set<string>();
     let tier4Used = 0;
+
+    const editableBaseNames = new Set<string>();
+    for (const ed of editable) {
+      const base = path.basename(ed.file).replace(/\.(ts|tsx|mts|cts|go|py)$/, "").toLowerCase();
+      if (base.length >= 2) editableBaseNames.add(base);
+    }
+
+    const candidateTests: Array<{ sym: IndexedSymbol; sameBase: boolean; refCount: number; lineCount: number }> = [];
     for (const id of editableSet) {
       for (const testId of this.index.getTestedBy(id)) {
-        if (seenTests.has(testId) || editableSet.has(testId) || tests.length >= 2) continue;
+        if (seenTests.has(testId) || editableSet.has(testId)) continue;
         const testSym = this.index.getSymbol(testId);
         if (!testSym) continue;
         seenTests.add(testId);
-        const item = await this.toEditableItem(testSym);
-        const cost = estimateTokens(item.code) + estimateTokens(item.enclosing_scope ?? "") + 20;
-        const tLines =
-          item.code.split("\n").length +
-          (item.enclosing_scope ? item.enclosing_scope.split("\n").length + 1 : 0) +
-          2;
-        if (
-          usedTokens + tier4Used + cost > budget ||
-          totalLines + tLines > maxTotalLines ||
-          (tests.length > 0 && tier4Used + cost > testsBudget)
-        ) {
-          continue;
+        const testBase = path.basename(testSym.file).toLowerCase();
+        let sameBase = false;
+        for (const b of editableBaseNames) {
+          if (testBase.startsWith(b + ".") || testBase.startsWith(b + "_")) {
+            sameBase = true;
+            break;
+          }
         }
-        tests.push(item);
-        tier4Used += cost;
-        totalLines += tLines;
+        candidateTests.push({
+          sym: testSym,
+          sameBase,
+          refCount: this.index.getReferences(testId).length,
+          lineCount: testSym.endLine - testSym.startLine + 1,
+        });
       }
+    }
+
+    // Prefer same-module unit tests (fewest refs, concise length) and cap scanned candidates
+    candidateTests.sort(
+      (a, b) =>
+        Number(b.sameBase) - Number(a.sameBase) ||
+        a.refCount - b.refCount ||
+        a.lineCount - b.lineCount
+    );
+
+    for (const cand of candidateTests.slice(0, 20)) {
+      if (tests.length >= 2) break;
+      const testSym = cand.sym;
+      const minCost = estimateTokens(testSym.code) + 20;
+      const minLines = cand.lineCount + 2;
+      if (
+        usedTokens + tier4Used + minCost > budget ||
+        totalLines + minLines > maxTotalLines ||
+        (tests.length > 0 && tier4Used + minCost > testsBudget)
+      ) {
+        continue;
+      }
+      const item = await this.toEditableItem(testSym);
+      const cost = estimateTokens(item.code) + estimateTokens(item.enclosing_scope ?? "") + 20;
+      const tLines =
+        item.code.split("\n").length +
+        (item.enclosing_scope ? item.enclosing_scope.split("\n").length + 1 : 0) +
+        2;
+      if (
+        usedTokens + tier4Used + cost > budget ||
+        totalLines + tLines > maxTotalLines ||
+        (tests.length > 0 && tier4Used + cost > testsBudget)
+      ) {
+        continue;
+      }
+      tests.push(item);
+      tier4Used += cost;
+      totalLines += tLines;
     }
     usedTokens += tier4Used;
 
@@ -404,16 +490,28 @@ export class Slicer {
   }
 
   private buildContainerSkeleton(sym: IndexedSymbol, children: IndexedSymbol[]): string {
-    const lines: string[] = [`${sym.signature} {`];
+    const comment = this.backend.getLineCommentPrefix(sym.file);
+    const isPy = sym.file.endsWith(".py");
+    const isEndBlock = sym.file.endsWith(".rb") || sym.file.endsWith(".rake") || sym.file.endsWith(".lua");
+    const header = isPy
+      ? `${sym.signature}:`
+      : isEndBlock
+        ? sym.signature
+        : `${sym.signature} {`;
+    const lines: string[] = [header];
     const sorted = [...children].sort((a, b) => a.startLine - b.startLine);
     const cap = 45;
     for (const c of sorted.slice(0, cap)) {
-      lines.push(`  ${c.signature}  // ${c.id} (L${c.startLine}-${c.endLine})`);
+      lines.push(`  ${c.signature}  ${comment} ${c.id} (L${c.startLine}-${c.endLine})`);
     }
     if (sorted.length > cap) {
-      lines.push(`  // +${sorted.length - cap} more members; expand(mode="outline", ids=["${sym.id}"])`);
+      lines.push(`  ${comment} +${sorted.length - cap} more members; expand(mode="outline", ids=["${sym.id}"])`);
     }
-    lines.push("}");
+    if (isEndBlock) {
+      lines.push("end");
+    } else if (!isPy) {
+      lines.push("}");
+    }
     return lines.join("\n");
   }
 
@@ -821,6 +919,25 @@ export class Slicer {
     walk(this.backend.rootDir);
     return { query, matches, truncated };
   }
+}
+
+function stripLeadingDocComments(code: string): string {
+  const trimmed = code.trimStart();
+  if (trimmed.startsWith("/**") || trimmed.startsWith("/*")) {
+    const endIdx = trimmed.indexOf("*/");
+    if (endIdx >= 0) {
+      const rest = trimmed.slice(endIdx + 2).trimStart();
+      if (rest.length > 0) return rest;
+    }
+  }
+  const lines = code.split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const t = lines[i].trim();
+    if (t === "" || t.startsWith("//")) i++;
+    else break;
+  }
+  return i > 0 && i < lines.length ? lines.slice(i).join("\n") : code;
 }
 
 function truncateLines(

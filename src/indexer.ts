@@ -119,6 +119,15 @@ export class SymbolIndex {
     this.rebuildBm25Stats();
     this.subwordIndex.rebuild(this.getAllSymbols());
     this.pageRankDirty = true;
+    this.schedulePrewarm();
+  }
+
+  private schedulePrewarm(): void {
+    const timer = setImmediate(() => {
+      this.subwordIndex.prewarm();
+      if (this.pageRankDirty) this.computePageRank();
+    });
+    timer.unref?.();
   }
 
   getPageRank(id: string): number {
@@ -239,19 +248,20 @@ export class SymbolIndex {
       }
     }
 
-    // 1. Evict old symbols & outgoing edges for dirty files
+    // 1. Evict old symbols & outgoing edges for dirty files (preserve incoming reverse edges
+    // temporarily so pure body edits with unchanged symbol IDs/kinds skip reverse-dep re-extraction)
     const removedIds: string[] = [];
+    const oldKinds = new Map<string, string>();
     for (const rel of dirtyRelFiles) {
       const oldIds = this.byFile.get(rel) ?? [];
       for (const id of oldIds) {
         removedIds.push(id);
         const oldSym = this.symbols.get(id);
         if (oldSym) {
+          oldKinds.set(id, oldSym.kind);
           this.removeSymbolFromLookups(oldSym);
         }
         this.clearOutgoingEdges(id);
-        this.referencedBy.delete(id);
-        this.testedBy.delete(id);
         this.symbols.delete(id);
         this.removeDocFromBm25(id);
       }
@@ -265,20 +275,33 @@ export class SymbolIndex {
     const oldIdSet = new Set(removedIds);
     const extractedSyms = await this.backend.extractSymbolsForFiles(Array.from(dirtyRelFiles));
     const newSyms: IndexedSymbol[] = [];
+    const newIdSet = new Set<string>();
     const addedNames = new Set<string>();
+    let structureChanged = false;
 
     for (const [rel, syms] of extractedSyms) {
       for (const s of syms) {
         this.addSymbol(s);
         newSyms.push(s);
+        newIdSet.add(s.id);
         if (!oldIdSet.has(s.id)) {
+          structureChanged = true;
           const shortName = s.name.split(".").pop() ?? s.name;
           if (shortName.length >= 2) addedNames.add(shortName);
+        } else if (oldKinds.get(s.id) !== s.kind) {
+          structureChanged = true;
         }
       }
       const ids = this.byFile.get(rel);
       if (ids) {
         ids.sort((a, b) => (this.symbols.get(a)?.start ?? 0) - (this.symbols.get(b)?.start ?? 0));
+      }
+    }
+    for (const oldId of removedIds) {
+      if (!newIdSet.has(oldId)) {
+        structureChanged = true;
+        this.referencedBy.delete(oldId);
+        this.testedBy.delete(oldId);
       }
     }
     if (newSyms.length > 0) {
@@ -300,12 +323,20 @@ export class SymbolIndex {
       }
     }
 
-    // 3. Re-extract edges for dirty files + 1-hop reverse-dep files
-    const edgeFiles = new Set<string>([...dirtyRelFiles, ...reverseDepRelFiles]);
-    for (const rel of edgeFiles) {
-      if (!dirtyRelFiles.has(rel)) {
-        for (const id of this.byFile.get(rel) ?? []) {
-          this.clearOutgoingEdges(id);
+    // 3. Re-extract edges: only include 1-hop reverse-dep files if symbols were added, removed, or changed kind
+    const edgeFiles = structureChanged
+      ? new Set<string>([...dirtyRelFiles, ...reverseDepRelFiles])
+      : dirtyRelFiles;
+    if (structureChanged) {
+      for (const id of newIdSet) {
+        this.referencedBy.delete(id);
+        this.testedBy.delete(id);
+      }
+      for (const rel of edgeFiles) {
+        if (!dirtyRelFiles.has(rel)) {
+          for (const id of this.byFile.get(rel) ?? []) {
+            this.clearOutgoingEdges(id);
+          }
         }
       }
     }
@@ -314,6 +345,7 @@ export class SymbolIndex {
 
     this.rebuildBm25Stats();
     this.pageRankDirty = true;
+    this.schedulePrewarm();
   }
 
   private ingestEdges(edges: ExtractedEdge[]): void {
@@ -518,35 +550,65 @@ export class SymbolIndex {
     return scores;
   }
 
-  searchHybrid(query: string, limit = 10): Array<{ id: string; score: number }> {
-    const exact = this.searchExactIdentifiers(query, limit * 2);
-    const bm25 = this.searchBM25(query, limit * 2);
-    const subword = this.subwordIndex.search(query, limit * 2);
+  searchHybrid(
+    query: string,
+    limit = 10,
+    fileFilter?: (relFile: string) => boolean
+  ): Array<{ id: string; score: number }> {
+    const fetchLimit = fileFilter ? Math.max(limit * 6, 60) : limit * 2;
+    const exact = this.searchExactIdentifiers(query, fetchLimit);
+    const bm25 = this.searchBM25(query, fetchLimit);
+    const subword = this.subwordIndex.search(query, fetchLimit);
+
+    const filterList = (list: Array<{ id: string; score: number }>) => {
+      if (!fileFilter) return list;
+      return list.filter((item) => {
+        const s = this.symbols.get(item.id);
+        return s ? fileFilter(s.file) : false;
+      });
+    };
 
     const lists: Array<Array<{ id: string; score: number }>> = [];
     const weights: number[] = [];
-    if (exact.length > 0) {
-      lists.push(exact);
+    const fExact = filterList(exact);
+    const fBm25 = filterList(bm25);
+    const fSubword = filterList(subword);
+    if (fExact.length > 0) {
+      lists.push(fExact);
       weights.push(1.8);
     }
-    if (bm25.length > 0) {
-      lists.push(bm25);
+    if (fBm25.length > 0) {
+      lists.push(fBm25);
       weights.push(1.2);
     }
-    if (subword.length > 0) {
-      lists.push(subword);
+    if (fSubword.length > 0) {
+      lists.push(fSubword);
       weights.push(1.0);
     }
     if (lists.length === 0) return [];
+
+    // Detect explicit file mentions in the query (e.g. "header.go", "src/types.ts") to boost matching files
+    const mentionedFiles = (query.match(/[A-Za-z0-9_./-]+\.(?:ts|tsx|mts|cts|go|py)\b/gi) ?? []).map(
+      (f) => f.toLowerCase()
+    );
 
     const fused = fuseRankingsRRF(lists, limit * 2, 60, weights);
     const ppr = this.computePersonalizedPageRank(fused, 8, 0.35);
 
     return fused
-      .map((item) => ({
-        id: item.id,
-        score: item.score * (1 + 0.35 * (ppr.get(item.id) ?? 0)),
-      }))
+      .map((item) => {
+        let score = item.score * (1 + 0.35 * (ppr.get(item.id) ?? 0));
+        if (mentionedFiles.length > 0) {
+          const sym = this.symbols.get(item.id);
+          if (sym) {
+            const fLower = sym.file.toLowerCase();
+            if (mentionedFiles.some((mf) => fLower === mf || fLower.endsWith("/" + mf))) {
+              score *= 1.45;
+            }
+          }
+        }
+        return { id: item.id, score };
+      })
       .sort((a, b) => b.score - a.score)
       .slice(0, limit);
   }

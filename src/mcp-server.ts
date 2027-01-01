@@ -8,7 +8,7 @@ import {
   formatCompactRefactor,
   formatCompactSlice,
   formatCompactUndo,
-  requestDaemon,
+  requestDaemonWithAutoStart,
 } from "./client.js";
 import {
   ApplyEditsResponse,
@@ -31,35 +31,25 @@ const TOOLS = [
   {
     name: "layers_slice",
     description:
-      "Retrieve a compact, token-budgeted working slice of connected TypeScript or Go symbols (editable bodies with enclosing scope, referenced types, 1-hop callee contracts, linked tests, and callers summary). Use ONLY when effective: large TypeScript/Go files (>=500 LOC, especially 800+ LOC) or multi-file refactors/navigation. Skip for small single-file edits (<400 LOC) or unsupported languages—use standard read_file/edit_file instead.",
+      "Token-budgeted working slice of connected symbols across 16 languages (TS/Go/Python + Rust/JS/C/C++/Java/C#/Ruby/PHP/Swift/Kotlin/Zig/Lua/Bash): bodies, scope, types, callees, tests, callers. Best for >=500 LOC files or multi-file refactors; skip for small single-file edits (<400 LOC).",
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string", description: "Natural language or symbol search query" },
-        seeds: {
-          type: "array",
-          items: { type: "string" },
-          description: "Explicit symbol IDs (e.g. src/orders/order-service.ts::OrderService.placeOrder or pkg/orders/service.go::OrderService.PlaceOrder)",
-        },
-        exclude_ids: {
-          type: "array",
-          items: { type: "string" },
-          description: "Symbol IDs already in context to omit from this slice (prevents redundant re-sending)",
-        },
-        budget: { type: "number", description: "Max token budget (default 2200)" },
-        include_callers: {
-          type: "boolean",
-          description: "Include up to 6 direct caller bodies as editable items (ideal for signature refactors)",
-        },
-        format: { type: "string", enum: ["compact", "json"], description: "Output format (default compact)" },
-        root: { type: "string", description: "Optional workspace root directory (overrides server default)" },
+        query: { type: "string", description: "Search query or symbol names" },
+        seeds: { type: "array", items: { type: "string" }, description: "Symbol IDs (file::Symbol)" },
+        file: { type: "string", description: "Optional file path or glob filter" },
+        exclude_ids: { type: "array", items: { type: "string" }, description: "Symbol IDs to omit" },
+        budget: { type: "number", description: "Max tokens (default 2200)" },
+        include_callers: { type: "boolean", description: "Include up to 6 caller bodies" },
+        format: { type: "string", enum: ["compact", "json"] },
+        root: { type: "string" },
       },
     },
   },
   {
     name: "layers_expand",
     description:
-      "Expand symbol bodies, AST outlines/skeletons (file, class/struct, or workspace RepoMap), full types, paginated callers, call paths, raw file line ranges, or symbol-annotated workspace grep.",
+      "Expand symbol bodies, AST outline (file/symbol/repo), full types, callers, call path, raw line range, or symbol-annotated grep.",
     inputSchema: {
       type: "object",
       required: ["mode"],
@@ -70,20 +60,20 @@ const TOOLS = [
         range: { type: "array", items: { type: "number" }, minItems: 2, maxItems: 2 },
         query: { type: "string" },
         glob: { type: "string" },
-        from: { type: "string", description: "Source symbol ID for mode='path'" },
-        to: { type: "string", description: "Target symbol ID for mode='path'" },
-        max_depth: { type: "number", description: "Max hops for mode='path' (default 6)" },
+        from: { type: "string" },
+        to: { type: "string" },
+        max_depth: { type: "number" },
         limit: { type: "number" },
         offset: { type: "number" },
-        format: { type: "string", enum: ["compact", "json"], description: "Output format (default compact)" },
-        root: { type: "string", description: "Optional workspace root directory" },
+        format: { type: "string", enum: ["compact", "json"] },
+        root: { type: "string" },
       },
     },
   },
   {
     name: "layers_apply",
     description:
-      "Apply batched AST-addressed symbol edits (prefer op='patch' for minimal output tokens!), with shadow-splice syntax validation, automatic direct imports, incremental typecheck, optional test verification, and capped auto-expansion of broken external callers. Best for >=500 LOC TypeScript or Go files or multi-file edits; skip for small single-file edits (<400 LOC) where standard edit_file is faster and cheaper.",
+      "Batched AST-addressed edits (prefer op='patch') with syntax check, auto-imports (TS/Go/Py), incremental typecheck (incl. cargo check for Rust), optional tests, and broken-caller expansion. Best for >=500 LOC files or multi-file edits.",
     inputSchema: {
       type: "object",
       required: ["edits"],
@@ -93,56 +83,51 @@ const TOOLS = [
           items: {
             type: "object",
             description:
-              "One of: {op:'patch', id, sha, target, replacement} | {op:'patch', id, sha, edits:[{target, replacement}]} | {op:'replace', id, sha, code} | {op:'import', file, statement} | {op:'create', file, position:'top'|'bottom'|'after:<id>'|'inside:<id>', code} | {op:'delete', id, sha}",
+              "{op:'patch',id,sha,target,replacement}|{op:'patch',id,sha,edits:[{target,replacement}]}|{op:'replace',id,sha,code}|{op:'import',file,statement}|{op:'create',file,position:'top'|'bottom'|'after:<id>'|'inside:<id>',code}|{op:'delete',id,sha}",
           },
         },
-        auto_imports: { type: "boolean", description: "Auto-insert unambiguous imports (default true)" },
-        verify: {
-          type: "string",
-          enum: ["types", "tests", "tests_all", "none"],
-          description: "Verification level after applying edits (default 'types')",
-        },
-        format: { type: "string", enum: ["compact", "json"], description: "Output format (default compact)" },
-        root: { type: "string", description: "Optional workspace root directory" },
+        auto_imports: { type: "boolean" },
+        verify: { type: "string", enum: ["types", "tests", "tests_all", "none"] },
+        format: { type: "string", enum: ["compact", "json"] },
+        root: { type: "string" },
       },
     },
   },
   {
     name: "layers_refactor",
-    description: "Execute a deterministic compiler-grade multi-file rename on CPU in <100ms.",
+    description: "Compiler-grade multi-file rename on CPU.",
     inputSchema: {
       type: "object",
       required: ["op", "id", "new_name"],
       properties: {
         op: { type: "string", enum: ["rename"] },
-        id: { type: "string", description: "Symbol ID to rename" },
-        new_name: { type: "string", description: "New valid identifier" },
-        format: { type: "string", enum: ["compact", "json"], description: "Output format (default compact)" },
-        root: { type: "string", description: "Optional workspace root directory" },
+        id: { type: "string" },
+        new_name: { type: "string" },
+        format: { type: "string", enum: ["compact", "json"] },
+        root: { type: "string" },
       },
     },
   },
   {
     name: "layers_undo",
-    description: "Restore files from an in-memory pre-edit snapshot (guards against clobbering external edits).",
+    description: "Restore pre-edit snapshot (guards external edits unless force=true).",
     inputSchema: {
       type: "object",
       properties: {
         snapshot_id: { type: "string" },
         force: { type: "boolean" },
-        format: { type: "string", enum: ["compact", "json"], description: "Output format (default compact)" },
-        root: { type: "string", description: "Optional workspace root directory" },
+        format: { type: "string", enum: ["compact", "json"] },
+        root: { type: "string" },
       },
     },
   },
   {
     name: "layers_index_tests",
-    description:
-      "Run workspace test files once in parallel with V8 coverage (TS) or go test -coverprofile (Go) to build an exact dynamic symbol -> test file map (catches indirect DI & integration tests).",
+    description: "Build dynamic symbol -> test map via V8 coverage (TS), go test -coverprofile (Go), or sys.settrace (Python).",
     inputSchema: {
       type: "object",
       properties: {
-        root: { type: "string", description: "Optional workspace root directory" },
+        root: { type: "string" },
       },
     },
   },
@@ -197,6 +182,9 @@ async function handleRequest(
 
   try {
     if (req.method === "initialize") {
+      // Speculatively pre-warm default workspace daemon in the background while
+      // the LLM reads the user prompt, hiding cold-start indexing latency.
+      void ensureDaemon(rootDir).catch(() => {});
       return send({
         jsonrpc: "2.0",
         id: req.id,
@@ -233,8 +221,6 @@ async function handleRequest(
           },
         });
       }
-      const socketPath = await ensureDaemon(targetRoot);
-
       let endpoint: string;
       const payload: unknown = args;
       const useCompact = args.format !== "json";
@@ -259,7 +245,7 @@ async function handleRequest(
         });
       }
 
-      const res = await requestDaemon(socketPath, "POST", endpoint, payload);
+      const res = await requestDaemonWithAutoStart(targetRoot, "POST", endpoint, payload);
       const dataObj =
         res.data && typeof res.data === "object" ? (res.data as Record<string, unknown>) : {};
       const isError =

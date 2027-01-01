@@ -447,4 +447,102 @@ describe("layers Phase 3 (MCP, V8 coverage, Hybrid RRF)", () => {
       daemon.host.dispose();
     }
   });
+
+  it("supports file-filtered slicing, smart scope compaction, and whitespace-tolerant patch fallback with hints", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "layers-opt-"));
+    dirs.push(dir);
+
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: { target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext", strict: true, noEmit: true },
+        include: ["src/**/*"],
+      })
+    );
+    fs.writeFileSync(
+      path.join(dir, "src/helpers.ts"),
+      `export const A = 1;\nexport const B = 2;\nexport const C = 3;\nexport const D = 4;\nexport const E = 5;\nexport const F = 6;\n`
+    );
+    fs.writeFileSync(
+      path.join(dir, "src/alpha.ts"),
+      [
+        `import { A, B, C, D, E, F } from "./helpers.js";`,
+        `export class BigWidget {`,
+        `  private f1 = 1;`,
+        `  private f2 = 2;`,
+        `  private f3 = 3;`,
+        `  private f4 = 4;`,
+        `  private f5 = 5;`,
+        `  private f6 = 6;`,
+        `  compute(x: number): number {`,
+        `    const base = x + this.f2 + B;`,
+        `    return base * 2;`,
+        `  }`,
+        `}`,
+      ].join("\n")
+    );
+    fs.writeFileSync(
+      path.join(dir, "src/beta.ts"),
+      `import { BigWidget } from "./alpha.js";\nexport function runWidget(w: BigWidget): number {\n  return w.compute(10);\n}\n`
+    );
+
+    const daemon = new LayersDaemon(dir, 0);
+    await daemon.ready();
+    try {
+      // 1. file filter restricts slice seeds to matching file
+      const filtered = await daemon.slicer.buildSlice({ query: "compute", file: "src/alpha.ts" });
+      assert.ok(filtered.seeds.length > 0);
+      assert.ok(filtered.seeds.every((s) => s.startsWith("src/alpha.ts::")));
+
+      // 2. Smart scope compaction: only referenced import B and referenced field f2 appear
+      const compItem = filtered.editable.find((e) => e.id === "src/alpha.ts::BigWidget.compute");
+      assert.ok(compItem, "BigWidget.compute in slice");
+      assert.ok(compItem.enclosing_scope?.includes("import { B } from \"./helpers.js\";"), `expected compacted import: ${compItem.enclosing_scope}`);
+      assert.ok(compItem.enclosing_scope?.includes("private f2 = 2;"), "includes referenced field f2");
+      assert.ok(!compItem.enclosing_scope?.includes("private f6 = 6;"), "omits unreferenced field f6 on >5-field class");
+
+      // 3. Whitespace-tolerant patch fallback succeeds when indentation differs uniquely
+      const applyRes = await daemon.editor.applyEdits({
+        edits: [
+          {
+            op: "patch",
+            id: compItem.id,
+            sha: compItem.sha,
+            target: "const base = x + this.f2 + B;\nreturn base * 2;", // missing 4-space indent
+            replacement: "const base = x + this.f2 + B;\nreturn base * 3;",
+          },
+        ],
+        verify: "types",
+      });
+      assert.equal(applyRes.status, "ok", `expected ok: ${JSON.stringify(applyRes)}`);
+      assert.ok(fs.readFileSync(path.join(dir, "src/alpha.ts"), "utf8").includes("    return base * 3;"));
+
+      // 4. Reverse-dep edge (beta.ts::runWidget -> alpha.ts::BigWidget.compute) preserved across pure body edit
+      const callers = daemon.index.getReferencedBy("src/alpha.ts::BigWidget.compute");
+      assert.ok(
+        callers.some((c) => c.targetId === "src/beta.ts::runWidget"),
+        `expected reverse caller preserved after body edit: ${JSON.stringify(callers)}`
+      );
+
+      // 5. Failed patch includes closest-lines hint so LLM avoids extra expand turn
+      const updatedSha = applyRes.updated.find((u) => u.id === compItem.id)?.sha;
+      const failRes = await daemon.editor.applyEdits({
+        edits: [
+          {
+            op: "patch",
+            id: compItem.id,
+            sha: updatedSha,
+            target: "const base = NON_EXISTENT_VAR;",
+            replacement: "const base = 0;",
+          },
+        ],
+      });
+      assert.equal(failRes.status, "aborted");
+      assert.ok(failRes.error?.includes("Closest lines in"), `expected closest-lines hint: ${failRes.error}`);
+      assert.ok(failRes.error?.includes("this.f2"), `expected matching line in hint: ${failRes.error}`);
+    } finally {
+      await daemon.stop();
+    }
+  });
 });

@@ -1,0 +1,137 @@
+{
+  "generated_at": "2027-01-01T16:40:16.008Z",
+  "results": [
+    {
+      "name": "flask",
+      "detected_languages": [
+        "python"
+      ],
+      "files": 83,
+      "total_loc": 18475,
+      "symbols": 1054,
+      "index_ms": 116.6,
+      "loc_per_sec": 158431,
+      "slice_ms": 10.59,
+      "slice_tokens": 2187,
+      "large_file": "src/flask/app.py",
+      "large_file_loc": 1687,
+      "large_file_raw_tokens": 16945,
+      "token_savings_vs_raw_file_pct": 87.1,
+      "rename_ms": 1.56,
+      "rename_locations": 3,
+      "edit_undo_ms": 59.09,
+      "edit_undo_ok": true
+    },
+    {
+      "name": "ripgrep",
+      "detected_languages": [
+        "rust",
+        "ruby",
+        "bash"
+      ],
+      "files": 108,
+      "total_loc": 58797,
+      "symbols": 3592,
+      "index_ms": 306.8,
+      "loc_per_sec": 191617,
+      "slice_ms": 12.37,
+      "slice_tokens": 2104,
+      "large_file": "crates/core/flags/defs.rs",
+      "large_file_loc": 8154,
+      "large_file_raw_tokens": 61741,
+      "token_savings_vs_raw_file_pct": 96.6,
+      "rename_ms": 0.37,
+      "rename_locations": 6,
+      "edit_undo_ms": 31.37,
+      "edit_undo_ok": true
+    },
+    {
+      "name": "libuv",
+      "detected_languages": [
+        "python",
+        "javascript",
+        "c",
+        "bash"
+      ],
+      "files": 389,
+      "total_loc": 123436,
+      "symbols": 3432,
+      "index_ms": 392.4,
+      "loc_per_sec": 314577,
+      "slice_ms": 13.4,
+      "slice_tokens": 1842,
+      "large_file": "src/unix/core.c",
+      "large_file_loc": 2210,
+      "large_file_raw_tokens": 12814,
+      "token_savings_vs_raw_file_pct": 85.6,
+      "rename_ms": 0.41,
+      "rename_locations": 1,
+      "edit_undo_ms": 2.41,
+      "edit_undo_ok": false
+    },
+    {
+      "name": "gson",
+      "detected_languages": [
+        "java"
+      ],
+      "files": 271,
+      "total_loc": 60482,
+      "symbols": 3999,
+      "index_ms": 480.5,
+      "loc_per_sec": 125865,
+      "slice_ms": 12.41,
+      "slice_tokens": 2156,
+      "large_file": "gson/src/main/java/com/google/gson/Gson.java",
+      "large_file_loc": 1289,
+      "large_file_raw_tokens": 14940,
+      "token_savings_vs_raw_file_pct": 85.6,
+      "rename_ms": 1.15,
+      "rename_locations": 859,
+      "edit_undo_ms": 70.38,
+      "edit_undo_ok": true
+    },
+    {
+      "name": "sinatra",
+      "detected_languages": [
+        "ruby"
+      ],
+      "files": 147,
+      "total_loc": 24406,
+      "symbols": 922,
+      "index_ms": 81.5,
+      "loc_per_sec": 299317,
+      "slice_ms": 2.25,
+      "slice_tokens": 659,
+      "large_file": "lib/sinatra/base.rb",
+      "large_file_loc": 2171,
+      "large_file_raw_tokens": 17043,
+      "token_savings_vs_raw_file_pct": 96.1,
+      "rename_ms": 0.4,
+      "rename_locations": 27,
+      "edit_undo_ms": 60.19,
+      "edit_undo_ok": true
+    },
+    {
+      "name": "express",
+      "detected_languages": [
+        "typescript",
+        "javascript"
+      ],
+      "files": 148,
+      "total_loc": 22824,
+      "symbols": 542,
+      "index_ms": 261.5,
+      "loc_per_sec": 87271,
+      "slice_ms": 1.44,
+      "slice_tokens": 689,
+      "large_file": "lib/application.js",
+      "large_file_loc": 640,
+      "large_file_raw_tokens": 3588,
+      "token_savings_vs_raw_file_pct": 80.8,
+      "rename_ms": 0.12,
+      "rename_locations": 2,
+      "edit_undo_ms": 3.58,
+      "edit_undo_ok": true
+    }
+  ]
+}
