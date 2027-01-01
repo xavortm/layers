@@ -327,33 +327,35 @@ export function formatCompactSlice(s: SliceResponse): string {
     out.push("\n## SKELETONS (expand members via mode='body')");
     for (const sk of s.skeletons) {
       out.push(`--- ${sk.id} | L${sk.lines[0]}-${sk.lines[1]} ---`);
-      out.push(sk.skeleton);
+      out.push(compactTypeCode(sk.skeleton));
     }
   }
 
   if (s.types.length > 0) {
     out.push("\n## TYPES");
-    let lastFile = "";
     for (const t of s.types) {
-      const [file, sym] = splitSymId(t.id);
-      if (file && file !== lastFile) {
-        out.push(`@ ${file}`);
-        lastFile = file;
-      }
-      out.push(`--- ${sym || t.id} ---\n${t.code}`);
+      out.push(`--- ${t.id} ---\n${compactTypeCode(t.code)}`);
     }
   }
 
   if (s.callees.length > 0) {
     out.push("\n## CALLEES");
-    let lastFile = "";
+    const byFile = new Map<string, Array<{ sym: string; sig: string }>>();
     for (const c of s.callees) {
       const [file, sym] = splitSymId(c.id);
-      if (file && file !== lastFile) {
-        out.push(`@ ${file}`);
-        lastFile = file;
+      const key = file || "";
+      let arr = byFile.get(key);
+      if (!arr) {
+        arr = [];
+        byFile.set(key, arr);
       }
-      out.push(`${sym || c.id}: ${c.signature}`);
+      arr.push({ sym: sym || c.id, sig: compactCalleeSignature(c.signature) });
+    }
+    for (const [file, entries] of byFile) {
+      if (file) out.push(`@ ${file}`);
+      for (const e of entries) {
+        out.push(`${e.sym}: ${e.sig}`);
+      }
     }
   }
 
@@ -413,43 +415,83 @@ function splitSymId(id: string): [string, string] {
   return idx >= 0 ? [id.slice(0, idx), id.slice(idx + 2)] : ["", id];
 }
 
+function compactTypeCode(code: string): string {
+  const lines = code.split("\n");
+  const out: string[] = [];
+  let inBlockComment = false;
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (inBlockComment) {
+      if (trimmed.includes("*/")) inBlockComment = false;
+      continue;
+    }
+    if (trimmed.startsWith("/*")) {
+      if (!trimmed.includes("*/")) inBlockComment = true;
+      continue;
+    }
+    if (trimmed.startsWith("//") && !trimmed.includes("expand([")) {
+      continue;
+    }
+    out.push(raw.trimEnd());
+  }
+  return out.length > 0 ? out.join("\n") : code;
+}
+
+function compactCalleeSignature(sig: string): string {
+  // Strip leading JSDoc / block comments and standalone line comments, keep trailing /* L...; expand ... */ hint
+  const lines = sig.split("\n");
+  const kept: string[] = [];
+  let inBlockComment = false;
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (inBlockComment) {
+      if (trimmed.includes("*/")) {
+        inBlockComment = false;
+        const after = trimmed.slice(trimmed.indexOf("*/") + 2).trim();
+        if (after) kept.push(after);
+      }
+      continue;
+    }
+    if (trimmed.startsWith("/**") || (trimmed.startsWith("/*") && !trimmed.includes("expand "))) {
+      if (!trimmed.includes("*/")) {
+        inBlockComment = true;
+      } else {
+        const after = trimmed.slice(trimmed.indexOf("*/") + 2).trim();
+        if (after) kept.push(after);
+      }
+      continue;
+    }
+    if (trimmed.startsWith("//")) continue;
+    kept.push(trimmed);
+  }
+  return (kept.length > 0 ? kept.join(" ") : sig).replace(/\s+/g, " ").trim();
+}
+
 function appendEditableItems(out: string[], items: EditableSliceItem[]): void {
   const shownScopeStateByFile = new Map<
     string,
     { blocks: Set<string>; imports: Set<string> }
   >();
-  // Group editable items by file to eliminate repeated full path prefixes (BPE token savings)
-  const byFile = new Map<string, EditableSliceItem[]>();
   for (const item of items) {
-    let arr = byFile.get(item.file);
-    if (!arr) {
-      arr = [];
-      byFile.set(item.file, arr);
-    }
-    arr.push(item);
-  }
-  for (const [file, fileItems] of byFile) {
-    out.push(`@ ${file}`);
-    for (const item of fileItems) {
-      const [, shortName] = splitSymId(item.id);
-      out.push(`--- ${shortName || item.id} | sha=${item.sha} | L${item.lines[0]}-${item.lines[1]} ---`);
-      if (item.enclosing_scope) {
-        let state = shownScopeStateByFile.get(item.file);
-        if (!state) {
-          state = { blocks: new Set<string>(), imports: new Set<string>() };
-          shownScopeStateByFile.set(item.file, state);
-        }
-        const novel = deduplicateScopeBlocks(
-          item.enclosing_scope,
-          state.blocks,
-          state.imports
-        );
-        if (novel.length > 0) {
-          out.push(`/* scope */\n${novel}`);
-        }
+    out.push(`--- ${item.id} | sha=${item.sha} | L${item.lines[0]}-${item.lines[1]} ---`);
+    if (item.enclosing_scope) {
+      let state = shownScopeStateByFile.get(item.file);
+      if (!state) {
+        state = { blocks: new Set<string>(), imports: new Set<string>() };
+        shownScopeStateByFile.set(item.file, state);
       }
-      out.push(item.code);
+      const novel = deduplicateScopeBlocks(
+        item.enclosing_scope,
+        state.blocks,
+        state.imports
+      );
+      if (novel.length > 0) {
+        out.push(`/* scope */\n${novel}`);
+      }
     }
+    out.push(item.code);
   }
 }
 

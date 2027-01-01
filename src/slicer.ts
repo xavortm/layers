@@ -229,9 +229,25 @@ export class Slicer {
       }
 
       // Fast pre-check before extracting enclosing scope for non-foldable symbols that cannot fit
+      let preFoldedCode: string | undefined;
+      if (!isSoleExplicitSeed(id) && lineCount >= 35) {
+        const commentPrefix = this.backend.getLineCommentPrefix(sym.file);
+        const branchFolded = foldRepetitiveBranches(
+          sym.code,
+          sym.startLine,
+          queryTerms,
+          commentPrefix,
+          sym.file
+        );
+        if (branchFolded.length < sym.code.length * 0.85) {
+          preFoldedCode = branchFolded;
+        }
+      }
+      const candidateCode = preFoldedCode ?? sym.code;
+      const candidateLines = preFoldedCode ? preFoldedCode.split("\n").length : lineCount;
       if (editable.length > 0 && lineCount <= 155) {
-        const minCost = estimateTokens(sym.code) + 20;
-        const minLines = lineCount + 2;
+        const minCost = estimateTokens(candidateCode) + 20;
+        const minLines = candidateLines + 2;
         if (tier1Used + minCost > editableBudget || tier1Lines + minLines > maxTier1Lines) {
           overflowContracts.push({
             id: sym.id,
@@ -243,6 +259,9 @@ export class Slicer {
       }
 
       const item = await this.toEditableItem(sym, plannedTargetSet);
+      if (preFoldedCode) {
+        item.code = preFoldedCode;
+      }
       let effectiveScope = "";
       if (item.enclosing_scope) {
         const state = shownScopeStateByFile.get(item.file) ?? {
@@ -259,36 +278,23 @@ export class Slicer {
       let itemLines =
         item.code.split("\n").length + (effectiveScope ? effectiveScope.split("\n").length + 1 : 0) + 2;
 
-      // Structural switch/branch exemplar compression for repetitive dispatch functions (>55L)
-      // plus query-focused intra-symbol folding for giant functions (>155L).
+      // Query-focused intra-symbol folding for giant functions (>155L, or >100L when exceeding budget).
+      // Never double-fold already branch-folded code (which would drift line numbers); only fall back
+      // to foldLargeSymbolCode on original sym.code if preFoldedCode still exceeds remaining budget.
       const remainingTier1 = editableBudget - tier1Used;
-      if (!isSoleExplicitSeed(id) && lineCount > 55) {
-        const commentPrefix = this.backend.getLineCommentPrefix(sym.file);
-        const branchFolded = foldRepetitiveBranches(
-          item.code,
-          sym.startLine,
-          queryTerms,
-          commentPrefix
-        );
-        if (branchFolded.length < item.code.length * 0.85) {
-          item.code = branchFolded;
-          cost = estimateTokens(item.code) + estimateTokens(effectiveScope) + 20;
-          itemLines =
-            item.code.split("\n").length +
-            (effectiveScope ? effectiveScope.split("\n").length + 1 : 0) +
-            2;
-        }
-      }
-      if (
+      const needsLargeFold =
         !isSoleExplicitSeed(id) &&
+        (!preFoldedCode ||
+          cost > remainingTier1 ||
+          tier1Lines + itemLines > maxTier1Lines) &&
         (lineCount > 155 || (lineCount > 100 && cost > remainingTier1)) &&
         (cost > remainingTier1 ||
           cost > Math.floor(editableBudget * 0.6) ||
-          tier1Lines + itemLines > maxTier1Lines)
-      ) {
+          tier1Lines + itemLines > maxTier1Lines);
+      if (needsLargeFold) {
         const commentPrefix = this.backend.getLineCommentPrefix(sym.file);
         const folded = foldLargeSymbolCode(
-          item.code,
+          sym.code,
           sym.startLine,
           sym.id,
           sym.file,
@@ -1425,88 +1431,301 @@ function foldLargeSymbolCode(
 }
 
 /**
- * Structural Switch/Branch Exemplar Compression:
- * Detects repetitive case/else-if/match chains (>=6 arms at the same indent)
- * inside a function. Keeps the first 2 arms, any query-matching arm, and the
- * final arm (giving exact verbatim anchors for edit_file), while collapsing the
- * repetitive middle arms into a 1-line summary listing all collapsed labels.
+ * Structural Switch/Branch/Table Exemplar Compression:
+ * Detects repetitive:
+ *  - `if (...) { ... } else if (...) { ... }` chains (TS/JS/Go/Rust/C/Java)
+ *  - `switch` / `case` chains (TS/JS/Go/C/Java)
+ *  - Rust `match` arms
+ *  - Long repetitive object/map/array literal tables (>25 entries)
+ * ALWAYS keeps exact verbatim first 2 + query-matching + last entries/arms so
+ * `edit_file` exact-match never fails, collapsing middle runs into a 1-line
+ * summary listing collapsed labels and exact original line numbers.
  */
-function foldRepetitiveBranches(
+export function foldRepetitiveBranches(
   code: string,
   startLine: number,
   queryTerms: string[],
-  commentPrefix: string
+  commentPrefix: string,
+  file = ""
 ): string {
   const lines = code.split("\n");
-  if (lines.length < 55) return code;
+  if (lines.length < 35) return code;
 
-  // Find candidate branch starts grouped by indentation level
-  const armRe = /^(\s*)(?:case\s+([^:]+):|else\s+if\s*\(([^)]+)\)|([A-Za-z0-9_:."'|\s]{2,48})\s*=>)/;
-  const byIndent = new Map<string, Array<{ idx: number; label: string }>>();
+  const isRust = file.endsWith(".rs");
+  const lowerTerms = queryTerms.map((t) => t.toLowerCase()).filter((t) => t.length >= 2);
+
+  interface Arm {
+    idx: number;
+    label: string;
+  }
+  interface ChainCandidate {
+    kind: "branch" | "table";
+    indent: string;
+    arms: Arm[];
+    endIdx: number; // exclusive end of the last arm's span (or lines.length)
+  }
+
+  const indentOf = (line: string): number => {
+    let n = 0;
+    while (n < line.length && (line[n] === " " || line[n] === "\t")) n++;
+    return n;
+  };
+  const isIgnorableLine = (trimmed: string): boolean =>
+    trimmed.length === 0 ||
+    trimmed.startsWith("//") ||
+    trimmed.startsWith("/*") ||
+    trimmed.startsWith("*") ||
+    trimmed.startsWith("#");
+
+  // Split raw arm hits at the same indent into contiguous chains (no line dedenting strictly below indent)
+  const splitContiguous = (
+    rawArms: Arm[],
+    indentLen: number,
+    minArms: number,
+    kind: "branch" | "table",
+    indent: string
+  ): ChainCandidate[] => {
+    if (rawArms.length < minArms) return [];
+    const chains: ChainCandidate[] = [];
+    let cur: Arm[] = [rawArms[0]];
+    for (let k = 1; k < rawArms.length; k++) {
+      const prev = rawArms[k - 1].idx;
+      const next = rawArms[k].idx;
+      let broken = false;
+      for (let i = prev + 1; i < next; i++) {
+        const trimmed = lines[i].trim();
+        if (isIgnorableLine(trimmed)) continue;
+        if (indentOf(lines[i]) < indentLen) {
+          broken = true;
+          break;
+        }
+      }
+      if (broken) {
+        if (cur.length >= minArms) {
+          chains.push({ kind, indent, arms: cur, endIdx: lines.length });
+        }
+        cur = [rawArms[k]];
+      } else {
+        cur.push(rawArms[k]);
+      }
+    }
+    if (cur.length >= minArms) {
+      chains.push({ kind, indent, arms: cur, endIdx: lines.length });
+    }
+    return chains;
+  };
+
+  const candidates: ChainCandidate[] = [];
+
+  // 1. `switch` / `case` chains
+  const caseByIndent = new Map<string, Arm[]>();
+  const caseRe = /^(\s*)case\s+([^:]+):/;
   for (let i = 0; i < lines.length; i++) {
-    const m = armRe.exec(lines[i]);
+    const m = caseRe.exec(lines[i]);
     if (!m) continue;
     const indent = m[1];
-    const label = (m[2] ?? m[3] ?? m[4] ?? "").trim().slice(0, 32);
+    const label = m[2].trim().slice(0, 32);
     if (!label) continue;
-    let arr = byIndent.get(indent);
+    let arr = caseByIndent.get(indent);
     if (!arr) {
       arr = [];
-      byIndent.set(indent, arr);
+      caseByIndent.set(indent, arr);
     }
     arr.push({ idx: i, label });
   }
-
-  // Pick the largest repetitive chain (>=6 arms)
-  let bestChain: Array<{ idx: number; label: string }> | undefined;
-  let bestIndent = "";
-  for (const [indent, arr] of byIndent) {
-    if (arr.length >= 6 && (!bestChain || arr.length > bestChain.length)) {
-      bestChain = arr;
-      bestIndent = indent;
-    }
+  for (const [indent, raw] of caseByIndent) {
+    candidates.push(...splitContiguous(raw, indent.length, 5, "branch", indent));
   }
-  if (!bestChain) return code;
 
-  // Keep arms: first 2, last 1, and any arm whose body matches a query term
-  const keepArm = new Set<number>([0, 1, bestChain.length - 1]);
-  for (let a = 2; a < bestChain.length - 1; a++) {
-    const lo = bestChain[a].idx;
-    const hi = bestChain[a + 1].idx;
-    if (queryTerms.length > 0) {
-      const text = lines.slice(lo, hi).join("\n").toLowerCase();
-      if (queryTerms.some((t) => text.includes(t))) {
-        keepArm.add(a);
+  // 2. `if (...) { ... } else if (...) { ... }` chains (supports `} else if`, `else if`, Go/Rust no-paren)
+  const elseIfByIndent = new Map<string, Arm[]>();
+  const elseIfRe = /^(\s*)(?:\}\s*)?else\s+if\b\s*(?:\(([^)]+)\)|([^{]+))/;
+  for (let i = 0; i < lines.length; i++) {
+    const m = elseIfRe.exec(lines[i]);
+    if (!m) continue;
+    const indent = m[1];
+    const label = (m[2] ?? m[3] ?? "").trim().slice(0, 32);
+    if (!label) continue;
+    let arr = elseIfByIndent.get(indent);
+    if (!arr) {
+      arr = [];
+      elseIfByIndent.set(indent, arr);
+    }
+    arr.push({ idx: i, label });
+  }
+  for (const [indent, raw] of elseIfByIndent) {
+    candidates.push(...splitContiguous(raw, indent.length, 5, "branch", indent));
+  }
+
+  // 3. Rust `match` arms
+  if (isRust) {
+    const matchByIndent = new Map<string, Arm[]>();
+    const matchArmRe = /^(\s*)([^/\s][^=]*?)\s*=>/;
+    for (let i = 0; i < lines.length; i++) {
+      const m = matchArmRe.exec(lines[i]);
+      if (!m) continue;
+      const indent = m[1];
+      const pat = m[2].trim();
+      if (!pat || pat.startsWith("//") || pat.startsWith("/*")) continue;
+      let arr = matchByIndent.get(indent);
+      if (!arr) {
+        arr = [];
+        matchByIndent.set(indent, arr);
+      }
+      arr.push({ idx: i, label: pat.slice(0, 32) });
+    }
+    for (const [indent, raw] of matchByIndent) {
+      for (const ch of splitContiguous(raw, indent.length, 5, "branch", indent)) {
+        // Verify a `match ` keyword appears above the first arm at a strictly smaller indent
+        const firstIdx = ch.arms[0].idx;
+        let hasMatch = false;
+        for (let i = firstIdx - 1; i >= Math.max(0, firstIdx - 12); i--) {
+          const trimmed = lines[i].trim();
+          if (isIgnorableLine(trimmed)) continue;
+          if (indentOf(lines[i]) < indent.length) {
+            if (/\bmatch\b/.test(trimmed)) hasMatch = true;
+            break;
+          }
+        }
+        if (hasMatch) candidates.push(ch);
       }
     }
   }
+
+  // 4. Long repetitive object/map/array literal tables (>25 entries)
+  const tableByIndent = new Map<string, Arm[]>();
+  const entryKeyRe = /^(\s*)(?:(["'`][^"'`]{1,36}["'`]|[A-Za-z0-9_.-]{1,32})\s*:|(\(&?\[["'`][^"'`]{1,32}["'`]|["'`][^"'`]{1,32}["'`]|\{[^}]{1,32}))/;
+  const closerOnlyRe = /^\s*[\]})]+[,;]?\s*$/;
+  const keywordStartRe = /^(?:if|else|for|while|switch|case|default|return|const|let|var|func|fn|type|struct|class|interface|pub|import|export|break|continue|goto)\b/;
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+    if (isIgnorableLine(trimmed) || closerOnlyRe.test(rawLine) || keywordStartRe.test(trimmed)) {
+      continue;
+    }
+    const m = entryKeyRe.exec(rawLine);
+    if (!m) continue;
+    const indent = m[1];
+    if (indent.length === 0) continue;
+    const rawLabel = (m[2] ?? m[3] ?? "").replace(/^[(&\[{"'`]+/, "").replace(/["'`\]]+$/, "").trim();
+    const label = rawLabel.slice(0, 28);
+    if (!label) continue;
+    let arr = tableByIndent.get(indent);
+    if (!arr) {
+      arr = [];
+      tableByIndent.set(indent, arr);
+    }
+    arr.push({ idx: i, label });
+  }
+  for (const [indent, raw] of tableByIndent) {
+    for (const ch of splitContiguous(raw, indent.length, 26, "table", indent)) {
+      // Verify an opening bracket/brace/paren appears above the first entry at smaller indent
+      const firstIdx = ch.arms[0].idx;
+      let hasOpener = false;
+      for (let i = firstIdx - 1; i >= Math.max(0, firstIdx - 6); i--) {
+        const trimmed = lines[i].trim();
+        if (isIgnorableLine(trimmed)) continue;
+        if (indentOf(lines[i]) < indent.length) {
+          if (/[\[{(=]\s*$/.test(trimmed) || /[\[{]/.test(trimmed)) hasOpener = true;
+          break;
+        }
+      }
+      if (hasOpener) candidates.push(ch);
+    }
+  }
+
+  if (candidates.length === 0) return code;
+
+  // Select non-overlapping chains covering the most lines (minimum span 10 lines)
+  const sorted = candidates
+    .map((c) => ({
+      c,
+      lo: c.arms[0].idx,
+      hi: c.arms[c.arms.length - 1].idx,
+    }))
+    .filter((x) => x.hi - x.lo >= 10)
+    .sort((a, b) => b.hi - b.lo - (a.hi - a.lo));
+
+  const selected: Array<{ c: ChainCandidate; lo: number; hi: number }> = [];
+  for (const cand of sorted) {
+    if (selected.some((s) => !(cand.hi < s.lo || cand.lo > s.hi))) continue;
+    selected.push(cand);
+  }
+  if (selected.length === 0) return code;
+  selected.sort((a, b) => a.lo - b.lo);
 
   const out: string[] = [];
   let cursor = 0;
-  let a = 0;
-  while (a < bestChain.length - 1) {
-    if (keepArm.has(a)) {
-      const nextStart = bestChain[a + 1].idx;
-      for (let i = cursor; i < nextStart; i++) out.push(lines[i]);
-      cursor = nextStart;
-      a++;
-    } else {
-      // Collapse contiguous run of unkept arms
-      let b = a;
-      const labels: string[] = [];
-      while (b < bestChain.length - 1 && !keepArm.has(b)) {
-        labels.push(bestChain[b].label);
-        b++;
+
+  for (const { c: best } of selected) {
+    const arms = best.arms;
+    // Keep arms: first 2, last 1, and any arm whose body matches a discriminating query term
+    // (ignore query terms that appear in >=40% of middle arms, e.g. `ZodIssueCode` or `string`)
+    const keepArm = new Set<number>([0, 1, arms.length - 1]);
+    if (lowerTerms.length > 0 && arms.length > 3) {
+      const midCount = arms.length - 3;
+      const armTexts: string[] = [];
+      for (let a = 2; a < arms.length - 1; a++) {
+        armTexts.push(lines.slice(arms[a].idx, arms[a + 1].idx).join("\n").toLowerCase());
       }
-      const runStart = bestChain[a].idx;
-      const runEnd = bestChain[b].idx;
-      for (let i = cursor; i < runStart; i++) out.push(lines[i]);
-      const sample = labels.slice(0, 6).join(", ") + (labels.length > 6 ? `, +${labels.length - 6}` : "");
-      out.push(
-        `${bestIndent}${commentPrefix} ... ${labels.length} similar branches (${sample}) L${startLine + runStart}-L${startLine + runEnd - 1}`
-      );
-      cursor = runEnd;
-      a = b;
+      const maxHitArms = Math.max(2, Math.floor(midCount * 0.4));
+      const discriminatingTerms = lowerTerms.filter((t) => {
+        let hits = 0;
+        for (const txt of armTexts) {
+          if (txt.includes(t)) hits++;
+        }
+        return hits > 0 && hits <= maxHitArms;
+      });
+      if (discriminatingTerms.length > 0) {
+        for (let idx = 0; idx < armTexts.length; idx++) {
+          const txt = armTexts[idx];
+          if (discriminatingTerms.some((t) => txt.includes(t))) {
+            keepArm.add(idx + 2);
+          }
+        }
+      }
+    }
+
+    // Don't split fallthrough `case A:\ncase B:` groups where a kept arm has 0 body lines
+    if (best.kind === "branch") {
+      for (let a = 0; a < arms.length - 1; a++) {
+        if (keepArm.has(a) && arms[a + 1].idx === arms[a].idx + 1) {
+          keepArm.add(a + 1);
+        }
+      }
+    }
+
+    let a = 0;
+    const noun = best.kind === "table" ? "similar entries" : "similar branches";
+    while (a < arms.length - 1) {
+      if (keepArm.has(a)) {
+        const nextStart = arms[a + 1].idx;
+        for (let i = cursor; i < nextStart; i++) out.push(lines[i]);
+        cursor = nextStart;
+        a++;
+      } else {
+        // Collapse contiguous run of unkept arms (only if >= 2 arms to avoid pointless 1-arm folds)
+        let b = a;
+        const labels: string[] = [];
+        while (b < arms.length - 1 && !keepArm.has(b)) {
+          labels.push(arms[b].label);
+          b++;
+        }
+        const runStart = arms[a].idx;
+        const runEnd = arms[b].idx;
+        if (labels.length < 2 || runEnd - runStart < 4) {
+          for (let i = cursor; i < runEnd; i++) out.push(lines[i]);
+        } else {
+          for (let i = cursor; i < runStart; i++) out.push(lines[i]);
+          const sample =
+            labels.slice(0, 6).join(", ") + (labels.length > 6 ? `, +${labels.length - 6}` : "");
+          out.push(
+            `${best.indent}${commentPrefix} ... ${labels.length} ${noun} (${sample}) L${startLine + runStart}-L${startLine + runEnd - 1}`
+          );
+        }
+        cursor = runEnd;
+        a = b;
+      }
     }
   }
   for (let i = cursor; i < lines.length; i++) out.push(lines[i]);
