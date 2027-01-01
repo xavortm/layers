@@ -35,9 +35,11 @@ End-to-end multi-file feature & refactor tasks on real open-source repos with **
 | **3-Repo Aggregate** | **`$1.1031`** · 39t · 239s | **`$1.0122`** · **34t** · **219s** (`12`) | **`-8.2%` cost**, **`-11.5%` uncached**, **`-15.5%` totalIn**, **`-12.8%` turns**, **`-8.4%` faster** |
 
 **Current takeaways & caveats:**
-- **Biggest wins come from large multi-file discovery:** Keeping slices inline (`≤ 2,150` tokens / ~8.6KB), promoting thin-wrapper callees (e.g. Go `VisitAll` → `All`), and surfacing primary-seed parent structs in `## TYPES` drove the strongest gains (`-20.1%` cost and `-28.1%` time on `fasthttp`).
+- **Biggest wins come from large multi-file discovery:** Multi-focal submodular slicing, cross-file `## EDIT FOOTPRINT` projection, structural branch/table folding, and compact inline slices (`≤ 1,950` tokens / `<8.6KB`, zero spill-to-disk) drove strong gains (e.g. `-20.1%` cost / `-28.1%` time on `fasthttp`; `-7.0%` cost / `-15.7%` totalIn on `zod`).
+- **Offline 5-repo retrieval & compression benchmark** (3 Tier-1 repos + 2 unseen real OSS repos `honojs/hono` & `tidwall/gjson`): **100.0% file recall**, **100.0% term recall**, **6,742B avg slice size (-17.2%)**, **5/5 strictly inline (`<9KB`)**.
+- **Use `--wedge` mode for lowest MCP overhead:** Passing `--wedge` (or `LAYERS_WEDGE=1`) exposes only the 3 Wedge tools (`layers_slice`, `layers_expand`, `layers_verify`), cutting MCP `tools/list` schema overhead by **-80.6%** (`9,076B → 1,759B`, saving ~21.9k raw / ~5.85k cached-equivalent tokens per 12-turn session). Default 7-tool mode is also compacted by **-25.8%**.
 - **Use native `edit_file` for edits:** Using `layers` strictly for discovery/verification (the Wedge workflow) avoids the output-token overhead of sending edits through MCP.
-- **Run-to-run variance exists:** These are single-model experimental measurements (`n=1` per round across 5 iterative rounds); multi-model, multi-run stability testing is still needed before calling this production-ready.
+- **Run-to-run variance exists:** These are single-model experimental measurements (`n=1` per round); multi-model, multi-run stability testing is still needed before calling this production-ready.
 
 ---
 
@@ -73,12 +75,25 @@ Add `layers-mcp` to your MCP client (Antigravity, Claude Code, Cursor, etc.):
 
 To allow one MCP server to handle multiple projects, pass `--allow-roots /path/a,/path/b`.
 
+For the lowest token overhead (Wedge workflow: `layers_slice` + `layers_expand` + `layers_verify` with native `edit_file`), pass `--wedge` (or set `LAYERS_WEDGE=1`):
+
+```json
+{
+  "mcpServers": {
+    "layers": {
+      "command": "/path/to/layers/bin/layers-mcp",
+      "args": ["--root", "/path/to/your/workspace", "--wedge"]
+    }
+  }
+}
+```
+
 ---
 
 ## MCP Tools
 
-- **`layers_slice`** — Returns a compact, inline-sized, token-budgeted view (default 2,150 tokens / ~8.6KB, zero spill-to-disk) of the code you need to edit: relevant functions, surrounding scope, primary parent structs & referenced types, callee contracts, callers, related tests (with file line counts, tails, and inline Rust `mod tests` ranges), and git co-change hints.
-- **`layers_expand`** — Targeted drill-down: full function bodies, file/symbol/repo outlines, full type definitions, paginated callers, shortest call path between functions, raw line ranges (including negative EOF tail ranges like `[-50, -1]`), or symbol-aware `grep` (with automatic `±2` verbatim context lines for `≤ 10` matches).
+- **`layers_slice`** — Returns a compact, inline-sized, token-budgeted view (default 1,950 tokens / `<8.6KB`, zero spill-to-disk) powered by multi-focal query decomposition, graph-aware submodular knapsack packing, structural branch/table folding (`if/else if`, `switch/case`, Rust `match`, literal tables), cross-file `## EDIT FOOTPRINT` call-site snippets, small-parent sibling completion, referenced types, callee contracts, linked tests (with line counts & 6-line verbatim tails), callers, and git co-change hints.
+- **`layers_expand`** — Targeted drill-down: full function bodies, file/symbol/repo outlines, full type definitions, paginated callers, shortest call path between functions, raw line ranges (including negative EOF tail ranges like `[-50, -1]`), symbol-aware `grep` (with automatic `±2` verbatim context lines for `≤ 10` matches), or **`mode="batch"`** (bundle up to 6 sub-expands in 1 call with cross-batch deduplication and `<8.8KB` inline clamping).
 - **`layers_verify`** — Fast post-edit verification after native `edit_file`: refreshes edited files in the hot daemon, runs incremental type-checking (`tsc` / `go/types` / `cargo check`), auto-expands up to 5 broken external callers, and optionally runs targeted or full tests.
 - **`layers_apply`** — Optional batched AST-addressed edit engine (patch, replace, create, delete, or add imports) with syntax check, auto-imports, typecheck, and broken-caller expansion.
 - **`layers_refactor`** — Compiler-backed multi-file symbol rename on CPU (TypeScript and Go; disabled for Rust to prevent text-based corruption).
